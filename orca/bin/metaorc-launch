@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Поднять агента метаоркестратора во вкладке Orca и (по желанию) отдать ему задачу.
+
+    metaorc-launch <claude|codex|b24> <role> [--title T] [--model M] [--effort E]
+                   [--worktree SEL] [--spec-file F] [--run RUN_ID] [--keep-open]
+
+Почему отдельная команда, а не рецепт в скилле: роль передаётся только своим запуском
+(`orca terminal create --command …` + `worker-start --terminal`), а строка запуска Codex
+содержит TOML внутри кавычек внутри кавычек. Модель, собирающая её каждый раз руками, рано или
+поздно ошибётся в экранировании; здесь она собирается один раз и одинаково для всех харнесов.
+
+Печатает одну строку JSON: handle вкладки, dispatchId/taskId/runId (если отдана задача),
+cwd, каталог отчётов, команду запуска. Ошибка — JSON с полем error и код выхода 1.
+--title — заголовок вкладки и имя агента для клодиков: `<роль-участок>`, например `impl-be`.
+
+Окружение агента — контракт плагина MetaJetCore (MJC_AGENT_NAME, MJC_ROLE, MJC_PARENT_SESSION…):
+его читает мост клодиков (~/claudiki/bridge). Это не мусор от старой схемы, не удалять.
+CLAUDE_CODE_AGENT — голый id роли, как у плагина; применяет роль только --agent.
+"""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+
+ROLES = ("planner", "implementer", "researcher", "reviewer")
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROLES_DIR = os.path.join(os.path.dirname(HERE), "roles")
+
+
+def fail(msg, **extra):
+    print(json.dumps({"ok": False, "error": msg, **extra}, ensure_ascii=False))
+    sys.exit(1)
+
+
+def orca(*args):
+    """Вызов orca с --json; результат — поле result. Ошибку отдаём наружу текстом orca."""
+    proc = subprocess.run(["orca", *args, "--json"], capture_output=True, text=True)
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        fail("orca " + " ".join(args[:2]) + ": " + (proc.stderr or proc.stdout).strip())
+    if not data.get("ok"):
+        fail("orca " + " ".join(args[:2]) + ": " + json.dumps(data.get("error"), ensure_ascii=False))
+    return data.get("result", {})
+
+
+def worktree_path(selector):
+    """Каталог, где запустится агент: Codex нужен для доверия, отчётам — для METAORC_REPORTS."""
+    if selector in ("current", "active"):
+        return subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
+                              text=True).stdout.strip() or os.getcwd()
+    if selector.startswith("path:"):
+        return selector[5:]
+    if selector.startswith("id:") and "::" in selector:
+        return selector.split("::", 1)[1]
+    shown = orca("worktree", "show", "--worktree", selector)
+    return (shown.get("worktree") or shown).get("path") or os.getcwd()
+
+
+def role_body(role):
+    """Текст роли без frontmatter — для b24: файлов ролей у него нет, роль едет в начале задачи."""
+    parts = []
+    for name in (role + ".md", "_protocol.md"):
+        with open(os.path.join(ROLES_DIR, name), encoding="utf-8") as f:
+            text = f.read()
+        if text.startswith("---"):
+            text = text.split("---", 2)[2]
+        parts.append(text.strip())
+    return "\n\n".join(parts)
+
+
+def parent_session():
+    """(sessionId, имя) Claude-сессии оркестратора, из которого нас вызвали, или (None, None).
+
+    Ключ связи «агент → оркестратор» для клодиков (мост OctoDash группирует команду по
+    MJC_PARENT_SESSION, как у плагина). Имя ненадёжно (тёзки, /rename), поэтому идём по
+    процессам: предок, у которого есть запись реестра ~/.claude/sessions/<pid>.json, — это он.
+    Не нашли (оркестратор — Codex или b24) — связи нет, а не связь наугад.
+    """
+    pid = os.getppid()
+    for _ in range(16):
+        if pid <= 1:
+            break
+        path = os.path.expanduser("~/.claude/sessions/%d.json" % pid)
+        if os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    entry = json.load(f)
+                return entry.get("sessionId"), entry.get("name")
+            except (OSError, ValueError):
+                return None, None
+        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True)
+        try:
+            pid = int(out.stdout.strip())
+        except ValueError:
+            break
+    return None, None
+
+
+def role_model(role):
+    """Модель из frontmatter роли: её применил бы и --agent, но явный --model виден в строке
+    запуска и в Orca — оркестратору не надо гадать, на чём работает агент."""
+    with open(os.path.join(ROLES_DIR, role + ".md"), encoding="utf-8") as f:
+        text = f.read()
+    if text.startswith("---"):
+        for line in text.split("---", 2)[1].splitlines():
+            key, _, value = line.partition(":")
+            if key.strip() == "model" and value.strip() not in ("", "inherit"):
+                return value.strip()
+    return None
+
+
+def build_command(harness, role, cwd, model, effort):
+    if harness == "claude":
+        model = model or role_model(role)
+        cmd = ["claude", "--agent", "metaorc-" + role, "--permission-mode", "auto"]
+        if model:
+            cmd += ["--model", model]
+        if effort:
+            cmd += ["--effort", effort]
+    elif harness == "codex":
+        # Inline-таблица, а не projects."<путь>".trust_level: ключ -c режет по точкам, а в путях
+        # стендов пула точки есть (modules-pool-01.mysql.dev-b24.bx).
+        trust = 'projects={%s={trust_level="trusted"}}' % json.dumps(cwd)
+        # Без песочницы: в seatbelt не стартуют браузеры (решение разработчика, ARCHITECTURE.md).
+        # Хуки НЕ выключаем (в плагине было `--disable hooks`): через них Orca видит, что Codex
+        # работает или ждёт; без них значок вкладки молчит до worker_done. Вопроса «Review hooks»
+        # нет — Orca сама сверяет ~/.codex/hooks.json и пишет trusted_hash в config.toml.
+        cmd = ["codex", "-p", "metaorc-" + role, "--dangerously-bypass-approvals-and-sandbox",
+               "-c", trust]
+        if model:
+            cmd += ["-m", model]
+        if effort:
+            cmd += ["-c", "model_reasoning_effort=" + effort]
+    else:
+        fail("неизвестный харнес: " + harness)
+    return cmd
+
+
+def reports_dir(cwd):
+    """Каталог отчётов агентов — внутри рабочего дерева, `.metaorc/reports`.
+
+    Не /tmp: b24 в auto-режиме спрашивает подтверждение на запись вне рабочего дерева (агент
+    встаёт), а $TMPDIR чистится перезагрузкой. От git скрыт через info/exclude общего git-каталога —
+    одна строка на все worktree репозитория, в .gitignore проекта не лезем.
+    """
+    path = os.path.join(cwd, ".metaorc", "reports")
+    common = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute",
+                             "--git-common-dir"], capture_output=True, text=True).stdout.strip()
+    if common:
+        exclude = os.path.join(common, "info", "exclude")
+        try:
+            text = open(exclude, encoding="utf-8").read() if os.path.exists(exclude) else ""
+            if "/.metaorc/" not in text.splitlines():
+                os.makedirs(os.path.dirname(exclude), exist_ok=True)
+                with open(exclude, "a", encoding="utf-8") as f:
+                    f.write(("" if not text or text.endswith("\n") else "\n") +
+                            "# отчёты агентов metaorc (MetaJetCore/orca)\n/.metaorc/\n")
+        except OSError:
+            pass
+    return path
+
+
+def dispatch_ids(res, out):
+    disp = res.get("dispatch") or {}
+    out["dispatchId"] = res.get("dispatchId") or disp.get("id") or disp.get("dispatchId")
+    out["taskId"] = res.get("taskId") or (res.get("task") or {}).get("id") or disp.get("taskId")
+    out["runId"] = res.get("runId") or (res.get("run") or {}).get("id")
+    if not out["dispatchId"]:
+        out["workerStart"] = res
+
+
+def launch_b24(a, title, cwd, reports):
+    """b24 — только через слот Qwen Code в Orca (Settings → Agents → Qwen Code, команда `bgpt`).
+
+    Свой запуск (`terminal create --command b24…`) Orca агентом не признаёт: `worker-start
+    --terminal` отвечает agent_unconfigured, задачу не отдать (проверено 2026-11-27; имя процесса
+    `qwen` через жёсткую ссылку тоже не помогло). Слот Qwen Orca запускает сама и считает его
+    агентом — задача и worker_done ходят как у Claude и Codex.
+    Цена: строку запуска задаёт Orca, поэтому роль едет в начале задачи, а окружения клодиков
+    (MJC_*) у агента нет — мост его не покажет в команде.
+    """
+    if not a.spec_file:
+        fail("b24 поднимается только с задачей: нужен --spec-file (Orca запускает его сама)")
+    fd, spec = tempfile.mkstemp(prefix="metaorc-b24-", suffix=".md")
+    with os.fdopen(fd, "w", encoding="utf-8") as f, open(a.spec_file, encoding="utf-8") as s:
+        f.write("=== ТВОЯ РОЛЬ (действует на всю сессию) ===\n\n" + role_body(a.role) +
+                "\n\nКаталог отчётов: " + reports + "\n\n=== ЗАДАЧА ===\n\n" + s.read())
+    start = ["orchestration", "worker-start", "--environment", "local", "--agent", "qwen-code",
+             "--worktree", a.worktree, "--task-title", title, "--spec-file", spec]
+    if a.run:
+        start += ["--run", a.run]
+    if a.keep_open:
+        start.append("--keep-open")
+    res = orca(*start)
+    out = {"ok": True, "handle": res.get("terminal"), "title": title, "harness": "b24",
+           "role": a.role, "cwd": cwd, "reports": reports}
+    dispatch_ids(res, out)
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="metaorc-launch", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("harness", choices=("claude", "codex", "b24"))
+    p.add_argument("role", choices=ROLES)
+    p.add_argument("--title")
+    p.add_argument("--model")
+    p.add_argument("--effort")
+    p.add_argument("--worktree", default="current")
+    p.add_argument("--spec-file")
+    p.add_argument("--run")
+    p.add_argument("--keep-open", action="store_true")
+    p.add_argument("--timeout-ms", default="90000")
+    a = p.parse_args()
+
+    if a.spec_file and not os.path.isfile(a.spec_file):
+        fail("нет файла задачи: " + a.spec_file)
+
+    cwd = worktree_path(a.worktree)
+    reports = os.environ.get("METAORC_REPORTS") or reports_dir(cwd)
+    os.makedirs(reports, exist_ok=True)
+
+    title = a.title or "%s-%s" % (a.role, a.harness)
+    # Окружение — тот же контракт, что ставит агентам плагин MetaJetCore: по нему мост клодиков
+    # (~/claudiki/bridge) узнаёт агента, его роль и его оркестратора без своих правок.
+    env = {"METAORC_ROLE": a.role, "METAORC_REPORTS": reports,
+           "MJC_AGENT_NAME": title, "MJC_ROLE": a.role,
+           "CLAUDE_CODE_SESSION_NAME": title, "CLAUDE_CODE_AGENT": a.role}
+    sid, pname = parent_session()
+    if sid:
+        env["MJC_PARENT_SESSION"] = sid
+    if pname:
+        env["MJC_PARENT"] = pname[:64]
+    if os.environ.get("ORCA_TERMINAL_HANDLE"):
+        env["MJC_PARENT_HANDLE"] = os.environ["ORCA_TERMINAL_HANDLE"]
+
+    if a.harness == "b24":
+        launch_b24(a, title, cwd, reports)
+        return
+
+    cmd = build_command(a.harness, a.role, cwd, a.model, a.effort)
+    line = " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in env.items()) + " " + \
+        " ".join(shlex.quote(c) for c in cmd)
+
+    create = ["terminal", "create", "--worktree", a.worktree, "--title", title, "--command", line]
+    if a.keep_open:
+        create.append("--keep-open")
+    term = orca(*create)
+    handle = term.get("handle") or (term.get("terminal") or {}).get("handle")
+    if not handle:
+        fail("orca terminal create не вернул handle", result=term)
+
+    out = {"ok": True, "handle": handle, "title": title, "harness": a.harness, "role": a.role,
+           "cwd": cwd, "reports": reports, "command": line}
+
+    wait = orca("terminal", "wait", "--terminal", handle, "--for", "tui-idle",
+                "--timeout-ms", a.timeout_ms)
+    out["ready"] = wait.get("satisfied", wait)
+
+    if a.spec_file:
+        start = ["orchestration", "worker-start", "--environment", "local", "--spec-file", a.spec_file,
+                 "--terminal", handle]
+        if a.run:
+            start += ["--run", a.run]
+        if a.keep_open:
+            start.append("--keep-open")
+        dispatch_ids(orca(*start), out)
+    print(json.dumps(out, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
