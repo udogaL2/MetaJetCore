@@ -27,12 +27,17 @@ object CallerResolver {
      * Запись реестра сессии, открывшей соединение с порта [clientPort] к серверу на
      * [serverPort]. null — не определили однозначно.
      */
-    fun recordFor(clientPort: Int, serverPort: Int): SessionRecord? = try {
+    fun recordFor(clientPort: Int, serverPort: Int): SessionRecord? = resolve(clientPort, serverPort)?.record
+
+    /** Вызывающий и процессы, держащие соединение (у будильника — `curl`, потомок `claude`). */
+    data class Resolved(val record: SessionRecord, val pids: List<Long>)
+
+    fun resolve(clientPort: Int, serverPort: Int): Resolved? = try {
         val self = ProcessHandle.current().pid()
         val pids = pidsOnPort(clientPort, serverPort).filter { it != self }.distinct()
         recordForPids(pids).also {
             log.info("MetaJetCore: вызывающий по порту $clientPort: pid $pids → ${it?.let { r -> "${r.name} (${r.sessionId})" } ?: "не определён"}")
-        }
+        }?.let { Resolved(it, pids) }
     } catch (e: Throwable) {
         log.info("MetaJetCore: вызывающего по порту $clientPort определить не вышло: ${e.message}")
         null

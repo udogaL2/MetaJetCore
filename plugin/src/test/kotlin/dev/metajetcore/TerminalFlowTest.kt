@@ -275,6 +275,24 @@ class TerminalFlowTest : BasePlatformTestCase() {
             assertSame("вкладка AIR не нашлась по threadId", thread, Terminal.airThreadFile(project, caller.sessionId))
             assertNull(Terminal.airThreadFile(project, "чужая-сессия"))
 
+            // Тред, начатый кнопкой «новый тред»: threadId остаётся локальным id AIR, а сессия
+            // Claude — только в threadIdentity (PhpStorm 263.8054, 26.11).
+            val fresh = object : com.intellij.testFramework.LightVirtualFile("threadView-new"),
+                com.intellij.air.thread.view.AgentThreadViewContentFile {
+                override fun getThreadId() = "763162fb-4405-4298-92ec-a099831aa2dd"
+                override fun getThreadIdentity() = "claude:2231223b-4722-4f93-8006-288390c0e5f3"
+            }
+            com.intellij.openapi.fileEditor.FileEditorManager.getInstance(project).openFile(fresh, false)
+            try {
+                assertSame(
+                    "новый тред AIR не нашёлся по id сессии из threadIdentity",
+                    fresh,
+                    Terminal.airThreadFile(project, "2231223b-4722-4f93-8006-288390c0e5f3"),
+                )
+            } finally {
+                com.intellij.openapi.fileEditor.FileEditorManager.getInstance(project).closeFile(fresh)
+            }
+
             val started = onPooledThreadPumpingEdt {
                 manager.spawn(
                     role = Role.REVIEWER,
@@ -352,6 +370,44 @@ class TerminalFlowTest : BasePlatformTestCase() {
             SessionRegistry.findByName("mjc-manual-session") == null
         }
         Terminal.closeTab(project, tab)
+    }
+
+    fun testTerminalDraggedToEditorByHandIsFoundByProcess() {
+        // Разработчик запустил оркестратора командой claude в обычном терминале и перетащил
+        // вкладку наверх мышью. Это не TerminalViewVirtualFile, а общий файл платформы
+        // «вкладка тулвиндоу в редакторе» — плагин его не видел, и агенты открывались в
+        // текущем окне (26.11). Перетаскивание повторяем тем же, чем его делает платформа:
+        // снять вкладку с тулвиндоу и открыть её Content файлом ToolWindowEditorTabFile.
+        val tab = Terminal.openTab(
+            project = project,
+            name = "mjc-dragged",
+            workingDirectory = manager.projectDirectory(),
+            env = emptyMap(),
+        ) ?: throw AssertionError("вкладка не создалась")
+        awaitPumpingEdt("шелл поднялся") { Terminal.isRunning(tab) }
+        val content = tab.content ?: throw AssertionError("у вкладки нет Content")
+        Terminal.detachFromToolWindow(project, tab) ?: throw AssertionError("detachTab не вызвался")
+
+        val tabManager = project.getService(
+            Class.forName("com.intellij.openapi.wm.impl.tabInEditor.ToolWindowEditorTabManager"),
+        )
+        val file = tabManager.javaClass.methods
+            .first { it.name.startsWith("createEditorTabFileForContent") && it.parameterCount == 2 }
+            .invoke(tabManager, "Terminal", content) as com.intellij.openapi.vfs.VirtualFile
+        // Открыть такой файл тестовый менеджер редакторов не может (он открывает всё как
+        // текст и падает), поэтому проверяем хрупкую часть — цепочку рефлексии от файла до
+        // вкладки и её процесса. Перебор открытых файлов по имени класса тривиален.
+        try {
+            val found = Terminal.draggedTerminalTab(project, file)
+                ?: throw AssertionError("из перетащенного файла вкладка терминала не досталась")
+            val handle = Terminal.handleOf("доработки UIUX", found)
+                ?: throw AssertionError("у вкладки нет view")
+            assertSame(tab.view, handle.view)
+            assertEquals(Terminal.process(tab)?.pid, Terminal.process(handle)?.pid)
+            assertNotNull(Terminal.process(handle)?.pid)
+        } finally {
+            Terminal.closeTab(project, tab)
+        }
     }
 
     fun testTabWithLivingProcessIsNotClosedBehindAModalDialog() {

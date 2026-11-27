@@ -51,6 +51,12 @@
 - **Каталог агента — `workdir` из `spawn_agent`**, затем cwd вызывающего, затем каталог проекта
   (`AgentManager.workDirFor`). Оркестратор часто стартует в основном checkout, а фичу ведёт в
   клоне `bx clone` рядом — угадать клон нельзя. Доверие Codex — тому же каталогу.
+- **Ответ Codex/b24 будит оркестратора сам** (`docs/PLAN-WAKE.md`): фоновая команда
+  `curl …/mjc/wait` завершается при ответе, и Claude Code будит сессию — проверено, в т.ч. в AIR
+  и после `/clear`/`/compact`. Будильник — сигнал, ответы забирает `await_messages`. Channels и
+  протокол сокета сессии — не брать (скрытый флаг запуска / подписанный недокументированный).
+- **Codex — без песочницы** (`-s danger-full-access`): в `workspace-write` не стартуют браузеры —
+  seatbelt режет Mach-порт Chromium, ключа нет (Codex 0.169). Решение разработчика.
 - **Сессия Claude в IDE — не обязательно терминал.** Вкладка AIR (Agent Threads):
   `AgentThreadViewContentFile`, `getThreadId()` = `sessionId`. По ней агент открывается рядом
   с родителем (`Terminal.airThreadFile`). Подробности — `ARCHITECTURE.md` §2.11.
@@ -60,6 +66,12 @@
 - **Агент — процесс NON_SHELL-вкладки**: argv `<шелл> -l -i -c '[unset …; ]exec <команда>'`,
   `closeOnProcessTermination(true)`. Процесс умер — вкладка закрылась сама, без модального
   вопроса. Печати строки запуска в pty и хвостового `; exit` больше нет.
+- **Терминал, перетащенный в редактор мышью, — другой файл:** `ToolWindowEditorTabFile`
+  (`tool-window-editor-tab://…/Terminal/…`), вкладка — `ToolWindowEditorTabManager.getSession(file)
+  .content.getUserData(TerminalToolWindowTab.KEY)` (`Terminal.draggedTerminalTab`, 263.8054). Без
+  этого оркестратор, запущенный `claude` руками и утащенный наверх, не находился.
+- **Тред AIR, начатый «новым тредом», живёт под локальным id** (`local:<uuid>`), сессию Claude
+  AIR привязывает позже — ищем по всем id вкладки (`Terminal.airIds`), не только `getThreadId()`.
 - **Терминал в редакторе — `TerminalViewVirtualFile.getTab()`.** `getTerminalView()` нет ни в
   262, ни в 263. `Content.manager` для побывавших в редакторе вкладок врёт — открытость
   проверяем по спискам платформы.

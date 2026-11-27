@@ -109,6 +109,59 @@ class McpIntegrationTest : BasePlatformTestCase() {
         return record
     }
 
+    /**
+     * Codex-агент группы [owner] — как его восстанавливает плагин после перезагрузки: по ленте.
+     * Спавн Codex требует терминала; здесь важен только ящик. Ход агента идёт.
+     */
+    private fun adoptCodex(owner: SessionRecord, name: String, sessionId: String = "thread-$name"): Path {
+        val rollout = registryDir.resolve("rollout-$name.jsonl")
+        Files.writeString(rollout, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n")
+        manager.team.add(
+            TeamMember(
+                name = name,
+                owner = manager.team.ownerKey(owner),
+                harness = Harness.CODEX,
+                role = Role.IMPLEMENTER,
+                model = "",
+                pid = 7001,
+                sessionId = sessionId,
+                rollout = rollout.toString(),
+            ),
+        )
+        return rollout
+    }
+
+    /** Codex закончил ход с ответом [text]. */
+    private fun completeTurn(rollout: Path, text: String) {
+        Files.writeString(
+            rollout,
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"$text\"}}\n",
+            java.nio.file.StandardOpenOption.APPEND,
+        )
+    }
+
+    /** Весь текст ответа инструмента, с припиской плагина. */
+    private fun allText(tool: String, vararg arguments: Pair<String, Json>): String =
+        tools.call(Json.obj("name" to Json.of(tool), "arguments" to Json.obj(*arguments)))["content"]!!
+            .asList!!.joinToString("\n") { it["text"]!!.asString!! }
+
+    /** Будильник от имени [who], в фоне: он ждёт, пока есть чего ждать. */
+    private fun wakeAsync(
+        who: SessionRecord,
+        alive: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(true),
+    ): java.util.concurrent.CompletableFuture<String> {
+        val waiterTools = McpTools(project).apply { resolveWaiter = { who to { alive.get() } } }
+        return java.util.concurrent.CompletableFuture.supplyAsync { waiterTools.wait(null) }
+    }
+
+    private fun awaitArmed(who: SessionRecord) {
+        val deadline = System.currentTimeMillis() + 10_000
+        while (!manager.wakerArmed(who)) {
+            assertTrue("будильник не взвёлся", System.currentTimeMillis() < deadline)
+            Thread.sleep(50)
+        }
+    }
+
     private fun isError(tool: String, vararg arguments: Pair<String, Json>): Boolean =
         tools.call(Json.obj("name" to Json.of(tool), "arguments" to Json.obj(*arguments)))["isError"]?.asBoolean == true
 
@@ -190,6 +243,134 @@ class McpIntegrationTest : BasePlatformTestCase() {
         // tempo пишет модели в терминах Claude; Codex на них упал бы.
         assertEquals("", manager.modelFor(Role.IMPLEMENTER, Harness.CODEX, "opus"))
         assertEquals("gpt-x", manager.modelFor(Role.IMPLEMENTER, Harness.CODEX, "gpt-x"))
+    }
+
+    fun testRoleModelGoesOnlyToTheRolesHarness() {
+        // Ревьювер в настройках — Codex со своей моделью. b24-ревьювер (harness в вызове) с ней
+        // не стартует: у b24 своя модель по умолчанию.
+        val settings = MjcSettings.getInstance()
+        val harness = HashMap(settings.roleHarness)
+        val model = HashMap(settings.roleModel)
+        try {
+            settings.roleHarness[Role.REVIEWER.id] = Harness.CODEX.key
+            settings.roleModel[Role.REVIEWER.id] = "gpt-6.1-sol"
+            assertEquals("gpt-6.1-sol", manager.modelFor(Role.REVIEWER, Harness.CODEX, null))
+            assertEquals("", manager.modelFor(Role.REVIEWER, Harness.B24, null))
+            assertEquals(Role.REVIEWER.defaultModel, manager.modelFor(Role.REVIEWER, Harness.CLAUDE, null))
+            assertEquals("bitrix/x", manager.modelFor(Role.REVIEWER, Harness.B24, "bitrix/x"))
+        } finally {
+            settings.roleHarness = harness
+            settings.roleModel = model
+        }
+    }
+
+    // ------------------------------------------------------------- будильник (PLAN-WAKE)
+
+    fun testWakeHintWhileCodexWorksWithoutWaker() {
+        adoptCodex(orcA, "mjc-impl-cdx")
+        val text = allText("list_agents")
+        assertTrue(text, text.contains("БУДИЛЬНИК НЕ ВЗВЕДЁН"))
+        assertTrue(text, text.contains("/mjc/wait"))
+        // Чужой группе подсказка не нужна: её агенты Codex не её забота.
+        caller = orcB
+        assertFalse(allText("list_agents").contains("БУДИЛЬНИК"))
+    }
+
+    fun testNoWakeHintWithoutCodexAgents() {
+        adopt(orcA, 4343, "mjc-impl-cl", Role.IMPLEMENTER)
+        assertFalse(allText("list_agents").contains("БУДИЛЬНИК"))
+    }
+
+    fun testWakeRingsOnReplyAndLeavesItInTheMailbox() {
+        val rollout = adoptCodex(orcA, "mjc-impl-cdx")
+        val wake = wakeAsync(orcA)
+        awaitArmed(orcA)
+        // Пока ждёт — подсказки нет: будильник взведён.
+        assertFalse(allText("list_agents").contains("БУДИЛЬНИК"))
+        completeTurn(rollout, "фаза готова")
+        val text = wake.get(15, java.util.concurrent.TimeUnit.SECONDS)
+        assertTrue(text, text.contains("ответили") && text.contains("mjc-impl-cdx"))
+        assertTrue(text, text.contains("await_messages(timeout_s=0)"))
+        // Ответ будильник не забрал: оборванное соединение не теряет его.
+        val replies = callText("await_messages", "timeout_s" to Json.of(0))
+        assertTrue(replies, replies.contains("фаза готова"))
+    }
+
+    /**
+     * 16.11: Codex закончил ход, а сообщения оркестратора остались в очереди `codex queue` и
+     * ходом не стали. Плагин показывал «в работе», будильник молчал. Теперь это «застрял», и
+     * будильник звенит — один раз, а не по кругу после каждого перевзвода.
+     */
+    fun testIdleCodexWithQueuedMessagesIsStuckAndRingsOnce() {
+        val home = Files.createTempDirectory("codex-home")
+        dev.metajetcore.harness.Codex.homeOverride = home
+        try {
+            val thread = "01a1e4f8-e894-76b0-bff5-0f4db6fcecdf"
+            val rollout = adoptCodex(orcA, "mjc-impl-cdx", thread)
+            val quietSince = java.time.Instant.now().minusSeconds(120)
+            Files.writeString(
+                rollout,
+                "{\"timestamp\":\"$quietSince\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"готово\"}}\n",
+                java.nio.file.StandardOpenOption.APPEND,
+            )
+            val db = home.resolve("queue_1.sqlite").toString()
+            val sql = "create table queued_items(id text, thread_id text, payload_json text, queue_order int, " +
+                "created_at_ms int, updated_at_ms int); insert into queued_items values('m1','$thread','{}',0,0,0);"
+            assertEquals(0, ProcessBuilder("sqlite3", db, sql).start().waitFor())
+            callText("await_messages", "timeout_s" to Json.of(0))
+
+            val list = callText("list_agents")
+            assertTrue(list, list.contains("застрял"))
+
+            val text = wakeAsync(orcA).get(15, java.util.concurrent.TimeUnit.SECONDS)
+            assertTrue(text, text.contains("ждут в") && text.contains("mjc-impl-cdx"))
+
+            // Перевзведённый будильник о том же застревании не звенит.
+            val alive = java.util.concurrent.atomic.AtomicBoolean(true)
+            val again = wakeAsync(orcA, alive)
+            awaitArmed(orcA)
+            Thread.sleep(2_500)
+            assertFalse(again.isDone)
+            alive.set(false)
+            again.get(10, java.util.concurrent.TimeUnit.SECONDS)
+        } finally {
+            dev.metajetcore.harness.Codex.homeOverride = null
+        }
+    }
+
+    fun testWakeOfAnotherGroupDoesNotWaitForForeignAgents() {
+        adoptCodex(orcA, "mjc-impl-cdx")
+        val text = wakeAsync(orcB).get(10, java.util.concurrent.TimeUnit.SECONDS)
+        assertTrue(text, text.contains("нет агентов Codex или b24"))
+    }
+
+    fun testWakeReleasesWhenItsProcessDies() {
+        adoptCodex(orcA, "mjc-impl-cdx")
+        val alive = java.util.concurrent.atomic.AtomicBoolean(true)
+        val wake = wakeAsync(orcA, alive)
+        awaitArmed(orcA)
+        alive.set(false)
+        assertEquals("", wake.get(10, java.util.concurrent.TimeUnit.SECONDS))
+        assertFalse(manager.wakerArmed(orcA))
+    }
+
+    fun testSecondWakeOfTheGroupReplacesTheFirst() {
+        adoptCodex(orcA, "mjc-impl-cdx")
+        val first = wakeAsync(orcA)
+        awaitArmed(orcA)
+        val alive = java.util.concurrent.atomic.AtomicBoolean(true)
+        val second = wakeAsync(orcA, alive)
+        val text = first.get(10, java.util.concurrent.TimeUnit.SECONDS)
+        assertTrue(text, text.contains("заменён"))
+        assertTrue(manager.wakerArmed(orcA))
+        alive.set(false)
+        second.get(10, java.util.concurrent.TimeUnit.SECONDS)
+    }
+
+    fun testWakeWithoutKnownCallerRefuses() {
+        tools.resolveWaiter = { null }
+        val text = tools.wait(null)
+        assertTrue(text, text.contains("не удалось определить"))
     }
 
     fun testSendToClaudeAgentPointsToSendMessageWithItsAddress() {

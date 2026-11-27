@@ -58,6 +58,48 @@ data class AwaitResult(
     val notInMailbox: List<String>,
 )
 
+/**
+ * Чем кончилось ожидание будильника (docs/PLAN-WAKE.md). Ответы будильник не забирает — только
+ * называет, от кого они: их отдаёт `await_messages`, и потерять ответ в оборванном соединении
+ * нельзя.
+ */
+sealed interface WakeResult {
+    /** В ящике группы есть ответы этих агентов. */
+    data class Replies(val from: List<String>) : WakeResult
+
+    /** Агенты пропали из группы: закрыты или их процесс завершился. */
+    data class Gone(val names: List<String>) : WakeResult
+
+    /**
+     * Агенты не работают, а их сообщения ждут в очереди харнеса: без человека или оркестратора
+     * ход не начнётся. Будить, а не ждать: 16.11 такое полчаса выглядело как «ещё в работе».
+     */
+    data class Stuck(val names: List<String>) : WakeResult
+
+    /** В группе нет агентов Codex и b24 — ждать нечего. */
+    data object NoAgents : WakeResult
+
+    /** Та же группа взвела будильник ещё раз; этот больше не нужен. */
+    data object Replaced : WakeResult
+
+    /** Процесс, который ждал, умер, — отвечать некому. */
+    data object ClientGone : WakeResult
+
+    /** Плагин останавливается. */
+    data object Stopped : WakeResult
+}
+
+private val CLOCK = java.time.format.DateTimeFormatter.ofPattern("HH:mm")
+
+/** Время по часам разработчика: оркестратор сверяет его с тем, что видит человек. */
+internal fun clock(millis: Long): String =
+    CLOCK.format(java.time.Instant.ofEpochMilli(millis).atZone(java.time.ZoneId.systemDefault()))
+
+internal fun ago(millis: Long): String {
+    val s = ((System.currentTimeMillis() - millis) / 1000).coerceAtLeast(0)
+    return if (s < 60) "$s с назад" else "${s / 60} мин назад"
+}
+
 /** Результат отправки задачи агенту через плагин. */
 sealed interface DeliveryResult {
     data object Sent : DeliveryResult
@@ -77,6 +119,14 @@ sealed interface DeliveryResult {
     data object UnknownAgent : DeliveryResult
 
     data class Failed(val reason: String) : DeliveryResult
+
+    /**
+     * Codex принял сообщение в свою очередь, но идёт ход: ходом оно станет после его конца.
+     * Отдельно от [Sent]: 16.11 оркестратор принял «отправлено» за начатую работу, не увидел её
+     * на экране и решил, что сообщение пропало. [turnSince] — начало идущего хода, [inQueue] —
+     * сколько сообщений ждут, включая это (null — узнать нечем).
+     */
+    data class WaitsForTurn(val turnSince: Long?, val inQueue: Int?) : DeliveryResult
 }
 
 sealed interface ResetResult {
@@ -172,6 +222,15 @@ private interface ExternalAgent {
 
     /** Агент забыт: убрать то, что плагин заводил под него. */
     fun dispose() {}
+
+    /**
+     * Ход не идёт, а сообщения ждут в очереди харнеса — сами они ходом не станут, кто-то
+     * должен посмотреть вкладку (меню, вопрос). Будит будильник.
+     */
+    fun stuck(): Boolean = false
+
+    /** Сообщения, так и не ставшие ходом; null — узнать нечем. */
+    fun undelivered(): Int? = null
 }
 
 @Service(Service.Level.PROJECT)
@@ -189,6 +248,7 @@ class AgentManager(private val project: Project) : Disposable {
 
     /** Собранные, но ещё не отданные оркестратору ответы агентов не-Claude. */
     private val pending = ConcurrentHashMap<String, MutableList<String>>()
+    private val repliesLock = Any()
 
     /**
      * Кто какого агента запустил. Всё, что плагин делает с агентами, ограничено группой
@@ -232,9 +292,46 @@ class AgentManager(private val project: Project) : Disposable {
         override val harness get() = Harness.CODEX
         override val sessionId get() = session.id
         override val busy get() = reader.busy
-        override fun status() = if (reader.busy) "busy" else "idle"
+
+        /**
+         * Не просто busy/idle: экран вкладки Codex бывает несвежим (16.11 ход, начатый
+         * `codex queue`, на нём не показывался), и оркестратору нужно видеть по ленте, что ход
+         * идёт и агент жив, а по очереди — что его сообщения ждут.
+         */
+        override fun status(): String = buildString {
+            val queued = undelivered() ?: 0
+            if (reader.busy) {
+                append("busy")
+                reader.turnStartedAt?.let { append(", ход с ${clock(it)}") }
+                reader.lastEventAt?.let { append(", последнее событие ленты ${clock(it)} (${ago(it)})") }
+            } else if (stuck()) {
+                append("застрял: хода нет, а $queued сообщ. ждут в очереди Codex — посмотри read_tab")
+                return@buildString
+            } else {
+                append("idle")
+            }
+            if (queued > 0) append(", ждут в очереди Codex (станут ходом после текущего): $queued")
+        }
+
         override fun readCompletedTurns() = reader.readCompletedTurns()
-        override fun deliver(text: String) = deliverToCodex(session.id, text)
+
+        // Занятость — до отправки: менеджер только что дочитал ленту (collectReplies), а
+        // после отправки свободный тред мог уже взять сообщение в ход, и «занят» соврал бы.
+        override fun deliver(text: String): DeliveryResult {
+            val busyBefore = reader.busy
+            val result = deliverToCodex(session.id, text)
+            if (result != DeliveryResult.Sent || !busyBefore) return result
+            return DeliveryResult.WaitsForTurn(reader.turnStartedAt, undelivered())
+        }
+
+        override fun undelivered(): Int? = Codex.queuedMessages(session.id)
+
+        /** Пауза — чтобы не звать застрявшим тред, который как раз берёт сообщение в ход. */
+        override fun stuck(): Boolean {
+            if (reader.busy) return false
+            val quietFor = System.currentTimeMillis() - (reader.lastEventAt ?: return false)
+            return quietFor > STUCK_AFTER_MS && (undelivered() ?: 0) > 0
+        }
 
         // `/new` в Codex заводит новый тред с новым UUID, а его лента появится только со
         // следующим сообщением — плагин потерял бы адрес агента (docs/PLAN-0.4.md §4.6).
@@ -444,7 +541,11 @@ class AgentManager(private val project: Project) : Disposable {
         if (parentTab?.handle == null && parentFile == null) {
             // Не отказ: агент нужнее, чем его место на экране. Но в логе это должно быть
             // видно — иначе «вкладка снова упала вниз» разбирается вслепую.
-            log.info("MetaJetCore: вкладка родителя '${parent.name}' не найдена, агент откроется в текущем окне")
+            val air = runOnEdt { Terminal.airThreadFiles(project).map { "${it.presentableName}=${Terminal.airIds(it)}" } }
+            log.info(
+                "MetaJetCore: вкладка родителя '${parent.name}' (session ${caller.sessionId}, pid ${caller.pid}) " +
+                    "не найдена ни среди терминалов, ни среди AIR $air — агент откроется в текущем окне",
+            )
         }
         val place = ParentPlace(parentTab?.handle, parentFile)
 
@@ -549,13 +650,19 @@ class AgentManager(private val project: Project) : Disposable {
      *
      * Для Codex и b24 имена моделей Claude отбрасываются: tempo задаёт модель в терминах
      * Claude, и `-m opus` уронил бы их на старте. Пустая строка — модель из конфига самого CLI.
+     *
+     * Модель из настроек роли — только для харнеса роли из тех же настроек: в таблице они
+     * выбираются одной строкой. Агент, запущенный на другом харнесе (`harness` в вызове),
+     * получал её же — 16.11 b24-ревьювер ушёл с `-m gpt-6.1-sol` от Codex-ревьювера, а плагин
+     * сообщил оркестратору модель, на которой агент не работал.
      */
     internal fun modelFor(role: Role, harness: Harness, requested: String?): String {
         val explicit = requested?.trim()?.takeIf { it.isNotEmpty() }
+        val configured = settings.modelFor(role)?.takeIf { settings.harnessFor(role) == harness }
         return when (harness) {
-            Harness.CLAUDE -> explicit ?: settings.modelFor(role) ?: role.defaultModel
+            Harness.CLAUDE -> explicit ?: configured ?: role.defaultModel
             Harness.CODEX, Harness.B24 -> explicit?.takeUnless { Harness.isClaudeModel(it) }
-                ?: settings.modelFor(role)?.takeUnless { Harness.isClaudeModel(it) }
+                ?: configured?.takeUnless { Harness.isClaudeModel(it) }
                 ?: ""
         }
     }
@@ -656,7 +763,7 @@ class AgentManager(private val project: Project) : Disposable {
         while (System.currentTimeMillis() < deadline) {
             val pid = runOnEdt { Terminal.process(handle) }?.pid
             if (pid != null) {
-                when (val lookup = Codex.sessionOfProcess(pid, claimed)) {
+                when (val lookup = Codex.sessionOfProcess(pid, claimed, since)) {
                     is Codex.Lookup.Found -> lookup.session?.let { return it }
                     Codex.Lookup.Unavailable -> Codex.findNewSession(workDir, since, claimed)?.let { return it }
                 }
@@ -796,6 +903,8 @@ class AgentManager(private val project: Project) : Disposable {
         val name = member.entry.name
         val handle = tabOf(member) ?: return CloseResult.UnknownTab
         val external = externalAgents[name]
+        // Закрыл сам оркестратор — будить его вестью «агент пропал» незачем.
+        if (external != null) closedOnRequest += external.sessionId
         if (external == null && runOnEdt { Terminal.isOpen(project, handle) }) {
             runOnEdt { Terminal.send(handle, "/exit", execute = true) }
         }
@@ -953,13 +1062,119 @@ class AgentManager(private val project: Project) : Disposable {
         return AwaitResult(messages, still, notInMailbox)
     }
 
+    // ------------------------------------------------------------- будильник
+
+    /** Ждущий будильник группы: жив ли процесс, который его ждёт. */
+    private class Waker(val clientAlive: () -> Boolean)
+
+    /** Будильники по процессу оркестратора: один на группу. */
+    private val wakers = ConcurrentHashMap<String, Waker>()
+
+    /**
+     * Сессии агентов, закрытых через close_agent. По sessionId, не по имени: имя
+     * освобождается и достаётся следующему агенту, и того пропажа уже должна будить.
+     */
+    private val closedOnRequest: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Сессии, о застревании которых будильник уже сказал (до выхода из застревания). */
+    private val stuckReported: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * Ключ — процесс оркестратора, а не sessionId: тот меняется по `/clear`, и после сброса
+     * второй будильник не заменил бы первый, а встал рядом.
+     */
+    private fun wakerKey(caller: SessionRecord): String = "${caller.pid}:${caller.procStart.orEmpty()}"
+
+    /**
+     * Ждать, пока агент Codex или b24 из группы [caller] ответит или пропадёт.
+     *
+     * Зачем это при живом [awaitMessages]. Реализацию ведёт Codex, его ход длится десятки
+     * минут, а MCP-вызов держать дольше пары минут нельзя: оркестратор звал бы
+     * `await_messages` по кругу, тратя ходы, и всё это время не слышал бы своих
+     * Claude-агентов. Будильник ждёт в фоновой команде оркестратора (`curl` на
+     * `/mjc/wait`), а её завершение Claude Code сам превращает в пробуждение сессии
+     * (проверено живьём, docs/PLAN-WAKE.md).
+     *
+     * Ответы отсюда не забираются: соединение могло оборваться, и ответ ушёл бы в пустоту.
+     * [clientAlive] — жив ли ждущий процесс: мёртвый не узнает о событии, поток освобождаем.
+     */
+    fun wake(caller: SessionRecord, clientAlive: () -> Boolean): WakeResult {
+        val key = wakerKey(caller)
+        val me = Waker(clientAlive)
+        wakers.put(key, me)
+        try {
+            var known = externalMembers(caller)
+            if (known.isEmpty()) return WakeResult.NoAgents
+            // Имя → сессия: после закрытия агента в externalAgents его уже нет.
+            val sessions = HashMap<String, String>()
+            fun remember(names: List<String>) = names.forEach { n -> externalAgents[n]?.let { sessions[n] = it.sessionId } }
+            remember(known)
+            var tick = 0
+            while (true) {
+                if (wakers[key] !== me) return WakeResult.Replaced
+                if (!clientAlive()) return WakeResult.ClientGone
+                collectReplies()
+                val ready = known.filter { pending[it]?.isNotEmpty() == true }
+                if (ready.isNotEmpty()) return WakeResult.Replies(ready)
+                // Застревание будит один раз: перевзведённый будильник иначе звенел бы сразу же,
+                // по кругу, пока агента не разберут.
+                val stuck = known.filter { name ->
+                    val agent = externalAgents[name] ?: return@filter false
+                    if (agent.stuck()) true else { stuckReported.remove(agent.sessionId); false }
+                }.filter { name -> externalAgents[name]?.sessionId?.let { stuckReported.add(it) } == true }
+                if (stuck.isNotEmpty()) return WakeResult.Stuck(stuck)
+                // Состав — реже: проверка закрытых вкладок ходит в EDT.
+                if (tick++ % WAKE_MEMBERS_EVERY == 0) {
+                    val now = externalMembers(caller)
+                    val gone = (known - now.toSet()).filterNot { sessions[it] in closedOnRequest }
+                    if (gone.isNotEmpty()) return WakeResult.Gone(gone)
+                    remember(now)
+                    // Агент, заведённый после взвода, тоже будит.
+                    known = now
+                }
+                Thread.sleep(WAKE_POLL_MS)
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return WakeResult.Stopped
+        } finally {
+            wakers.remove(key, me)
+        }
+    }
+
+    /** Взведён ли будильник группы [caller] — и жив ли процесс, который его ждёт. */
+    fun wakerArmed(caller: SessionRecord): Boolean =
+        wakers[wakerKey(caller)]?.let { runCatching { it.clientAlive() }.getOrDefault(false) } == true
+
+    /**
+     * Чего ждёт группа без будильника: работающие агенты Codex/b24 и непрочитанные ответы.
+     * null — будильник взведён или ждать некого.
+     */
+    fun unattended(caller: SessionRecord): Unattended? {
+        val external = externalMembers(caller)
+        if (external.isEmpty() || wakerArmed(caller)) return null
+        collectReplies()
+        val unread = external.filter { pending[it]?.isNotEmpty() == true }
+        val working = external.filter { externalAgents[it]?.busy == true && it !in unread }
+        return if (unread.isEmpty() && working.isEmpty()) null else Unattended(working, unread)
+    }
+
+    data class Unattended(val working: List<String>, val unread: List<String>)
+
+    /** Имена агентов Codex и b24 группы [caller]. */
+    private fun externalMembers(caller: SessionRecord): List<String> =
+        members(caller).map { it.entry.name }.filter { externalAgents.containsKey(it) }
+
     /**
      * Дочитать ленты агентов не-Claude и разложить завершённые ходы по ящикам.
      *
      * Копию пишем журналом в каталог отчётов: ящик живёт в памяти IDE, а оркестратор может
      * перезапуститься посреди волны — тогда ответ хотя бы найдётся глазами.
+     *
+     * Под замком: читают одновременно будильники нескольких групп и `await_messages`, а
+     * смещение в ленте у агента одно — без замка ход мог бы попасть в ящик дважды.
      */
-    private fun collectReplies() {
+    private fun collectReplies() = synchronized(repliesLock) {
         for ((name, agent) in externalAgents) {
             val replies = agent.readCompletedTurns()
             if (replies.isEmpty()) continue
@@ -1136,6 +1351,10 @@ class AgentManager(private val project: Project) : Disposable {
     }
 
     /** Агент не-Claude: сообщения ему — через send_to_agent, а не SendMessage. */
+    /** Сообщения агента [rawName], ждущие в очереди харнеса; null — не Codex или узнать нечем. */
+    fun undelivered(caller: SessionRecord, rawName: String): Int? =
+        member(caller, rawName)?.let { externalAgents[it.entry.name] }?.undelivered()
+
     fun isExternal(caller: SessionRecord, rawName: String): Boolean =
         member(caller, rawName)?.let { externalAgents.containsKey(it.entry.name) } == true
 
@@ -1707,6 +1926,13 @@ class AgentManager(private val project: Project) : Disposable {
         const val MAX_PARENT_NAME = 64
 
         const val POLL_INTERVAL_MS = 250L
+
+        /** Будильник ждёт десятки минут: опрос раз в секунду, состав группы — раз в 5 с. */
+        const val WAKE_POLL_MS = 1_000L
+
+        /** Сколько тишины в ленте при непустой очереди считать застреванием. */
+        const val STUCK_AFTER_MS = 60_000L
+        const val WAKE_MEMBERS_EVERY = 5
 
         /** Обёртка пользователя может стоять между шеллом вкладки и `claude` в несколько слоёв. */
         const val MAX_ANCESTOR_DEPTH = 6

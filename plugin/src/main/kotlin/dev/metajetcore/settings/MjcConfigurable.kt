@@ -276,16 +276,21 @@ class MjcConfigurable : BoundConfigurable("MetaJetCore") {
             val command = commandOf(harness)
             val cached = ModelCatalog.cached(harness, command)
             models[harness] = cached ?: ModelCatalog.fallback(harness)
-            if (cached != null) {
+            if (cached != null && !ModelCatalog.stale(harness, command)) {
                 modelStatus[harness] = "${harness.displayName}: ${cached.size} моделей"
                 continue
             }
-            modelStatus[harness] = "${harness.displayName}: спрашиваю список моделей…"
+            // Старый список виден сразу, свежий подменит его, когда CLI ответит.
+            modelStatus[harness] = "${harness.displayName}: " +
+                if (cached != null) "${cached.size} моделей, обновляю…" else "спрашиваю список моделей…"
             ModelCatalog.load(harness, command, shellPath).thenAccept { loaded ->
                 ApplicationManager.getApplication().invokeLater({
                     if (loaded != null) models[harness] = loaded
-                    modelStatus[harness] = if (loaded != null) "${harness.displayName}: ${loaded.size} моделей"
-                    else "${harness.displayName}: список не получен — впишите модель вручную"
+                    modelStatus[harness] = when {
+                        loaded != null -> "${harness.displayName}: ${loaded.size} моделей"
+                        cached != null -> "${harness.displayName}: ${cached.size} моделей (обновить не вышло)"
+                        else -> "${harness.displayName}: список не получен — впишите модель вручную"
+                    }
                     refreshModels()
                 }, ModalityState.any())
             }

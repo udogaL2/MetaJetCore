@@ -49,6 +49,10 @@ object Codex {
 
     internal fun profileText(role: Role): String = buildString {
         append("# Роль MetaJetCore. Файл переписывается плагином при старте IDE — правки потеряются.\n")
+        // Автокомпакт заранее, а не у края окна: шаг модели на 400k контекста втрое медленнее,
+        // чем на 100k (замер 17.11 по 30 сессиям: 8 с против 26 с), а фаза — 100+ шагов. В
+        // профиле, а не в глобальном config.toml: профиль пишет плагин, глобальный — разработчик.
+        append("model_auto_compact_token_limit = $AUTO_COMPACT_TOKENS\n")
         append("developer_instructions = ")
         append(tomlString(Roles.promptFor(role, Harness.CODEX)))
         append("\n")
@@ -119,8 +123,18 @@ object Codex {
      * треда или ни одной — null: связь наугад хуже отсутствия связи.
      *
      * [Lookup.Unavailable] — открытые файлы узнать нечем (нет lsof, Windows).
+     *
+     * [sinceMillis] — момент спавна: лента, начатая раньше, не наша, даже если процесс держит
+     * её открытой. 16.11 новый Codex-ревьювер получил итог давно закрытого исследователя: на
+     * старте Codex ненадолго открыл чужую старую ленту, своей ещё не было, и единственный
+     * открытый файл стал «сессией агента». Свой настоящий ответ агент так и не отдал.
      */
-    fun sessionOfProcess(rootPid: Long, claimed: Set<String>, root: Path = sessionsDirectory()): Lookup {
+    fun sessionOfProcess(
+        rootPid: Long,
+        claimed: Set<String>,
+        sinceMillis: Long,
+        root: Path = sessionsDirectory(),
+    ): Lookup {
         val pids = processTree(rootPid)
         val files = Commands.openFiles(pids) ?: return Lookup.Unavailable
         val sessionsRoot = normalize(root)
@@ -128,7 +142,13 @@ object Codex {
             .map { Paths.get(it) }
             .filter { it.name.startsWith("rollout-") && it.name.endsWith(".jsonl") }
             .filter { normalize(it).startsWith(sessionsRoot) }
-            .mapNotNull { path -> readMeta(path)?.takeUnless { it.subagent || it.id in claimed }?.let { Session(it.id, path) } }
+            .mapNotNull { path ->
+                readMeta(path)
+                    ?.takeUnless { it.subagent || it.id in claimed }
+                    // Время начала неизвестно — тоже не берём: связь наугад хуже её отсутствия.
+                    ?.takeIf { (it.startedAt ?: Long.MIN_VALUE) >= sinceMillis - CLOCK_SLACK_MS }
+                    ?.let { Session(it.id, path) }
+            }
             .distinctBy { it.id }
             .toList()
         if (sessions.size > 1) log.info("MetaJetCore: у процесса $rootPid несколько лент Codex: ${sessions.map { it.id }}")
@@ -245,6 +265,19 @@ object Codex {
         var busy: Boolean = true
             private set
 
+        /**
+         * Когда начался текущий (или последний) ход и когда в ленте было последнее событие.
+         * Экран вкладки Codex бывает неверен: 16.11 TUI не показывал ход, начатый
+         * `codex queue`, и оркестратор полчаса считал работающего агента зависшим. Лента не врёт.
+         */
+        @Volatile
+        var turnStartedAt: Long? = null
+            private set
+
+        @Volatile
+        var lastEventAt: Long? = null
+            private set
+
         /** Ответы завершённых ходов (`task_complete.last_agent_message`) с прошлого вызова. */
         @Synchronized
         fun readCompletedTurns(): List<String> {
@@ -253,24 +286,55 @@ object Codex {
             for (line in chunk.lineSequence()) {
                 if (line.isBlank()) continue
                 val event = Json.parseOrNull(line) ?: continue
+                val at = event["timestamp"]?.asString?.let(::parseInstant)
+                if (at != null) lastEventAt = at
+                if (event["type"]?.asString == "response_item") {
+                    noteTask(event["payload"])
+                    continue
+                }
                 if (event["type"]?.asString != "event_msg") continue
                 val payload = event["payload"] ?: continue
                 when (payload["type"]?.asString) {
-                    "task_started" -> busy = true
+                    "task_started" -> {
+                        busy = true
+                        turnStartedAt = at ?: turnStartedAt
+                        turnTask = null
+                    }
                     "task_complete" -> {
                         busy = false
                         // Ход без текста (агент только вызывал инструменты) — тоже ответ: иначе
                         // оркестратор ждал бы сообщения, которого не будет.
-                        replies += payload["last_agent_message"]?.asString ?: ""
+                        replies += answering(payload["last_agent_message"]?.asString ?: "")
                     }
                     "turn_aborted" -> {
                         busy = false
-                        replies += "(ход прерван)"
+                        replies += answering("(ход прерван)")
                     }
                 }
             }
             return replies
         }
+
+        /**
+         * С какого сообщения начался ход — его начало. Сообщения занятому агенту встают в
+         * очередь и становятся отдельными ходами позже; 16.11 оркестратор принимал отчёт по
+         * старой задаче за ответ на новую, а отменённое задание агент выполнил уже после отмены.
+         * Подпись «в ответ на» снимает эту путаницу.
+         */
+        private var turnTask: String? = null
+
+        private fun noteTask(payload: Json?) {
+            if (turnTask != null || payload?.get("type")?.asString != "message" || payload["role"]?.asString != "user") return
+            val text = payload["content"]?.asList?.firstNotNullOfOrNull { it["text"]?.asString }?.trim() ?: return
+            // Служебные вставки Codex в начале хода — не задача.
+            if (text.startsWith("# AGENTS.md") || text.startsWith("<")) return
+            turnTask = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.let {
+                if (it.length > TASK_PREVIEW) it.take(TASK_PREVIEW) + "…" else it
+            }
+        }
+
+        private fun answering(reply: String): String =
+            turnTask?.let { "[в ответ на: «$it»]\n$reply" } ?: reply
 
         private fun readChunk(): String? = try {
             RandomAccessFile(path.toFile(), "r").use { file ->
@@ -288,6 +352,34 @@ object Codex {
             null
         }
     }
+
+    private fun parseInstant(text: String): Long? =
+        runCatching { java.time.Instant.parse(text).toEpochMilli() }.getOrNull()
+
+    private val UUID_RE = Regex("^[0-9a-fA-F-]{36}$")
+
+    /**
+     * Сколько сообщений `codex queue` ждут в очереди треда [threadId] — ещё не стали ходом.
+     *
+     * `codex queue` ставит сообщение в `queue_1.sqlite`, а ходом оно становится, только когда
+     * тред свободен. Пока агент занят, сообщение не видно ни в ленте, ни на экране, и
+     * оркестратор считал его потерянным (16.11); закрытый агент оставлял его там навсегда.
+     * Утилита `sqlite3`, а не драйвер: сторонних библиотек в плагине нет (CLAUDE.md, правило 1);
+     * на macOS она есть всегда. null — узнать нечем.
+     */
+    fun queuedMessages(threadId: String): Int? {
+        if (!UUID_RE.matches(threadId)) return null
+        val db = home().resolve("queue_1.sqlite")
+        if (!Files.isRegularFile(db)) return null
+        val out = Commands.run(
+            listOf("sqlite3", "-readonly", db.toString(), "select count(*) from queued_items where thread_id='$threadId'"),
+        ) ?: return null
+        return out.trim().toIntOrNull()
+    }
+
+    private const val AUTO_COMPACT_TOKENS = 300_000
+
+    private const val TASK_PREVIEW = 100
 
     private val BACKSLASH: Char = 92.toChar()
 

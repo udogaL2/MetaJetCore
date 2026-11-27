@@ -104,6 +104,10 @@ class CodexTest {
         val agentFile = write("rollout-2026-11-16T13-26-53-agent.jsonl", "agent", "\"cli\"")
         val guardian = write("rollout-2026-11-16T13-28-20-guard.jsonl", "guard", """{"subagent":{"other":"guardian"}}""")
         val usersFile = write("rollout-2026-11-16T13-27-00-users.jsonl", "users", "\"vscode\"")
+        // Старая лента давно закрытого агента: Codex на старте может открыть её сам (16.11 так
+        // новый ревьювер получил чужой итог). Начата до спавна — не наша.
+        val oldFile = write("rollout-2026-11-16T12-00-00-old.jsonl", "old", "\"cli\"")
+        val spawnAt = Codex.startedFromFileName("rollout-2026-11-16T13-26-00-x")!!
         val stray = Files.createTempFile("not-a-session", ".txt")
 
         fun holder(vararg files: Path) = ProcessBuilder(
@@ -115,16 +119,16 @@ class CodexTest {
         // Агент — внук процесса вкладки: шелл → обёртка → codex.
         val tab = ProcessBuilder(
             "bash", "-c",
-            "python3 -c \"import sys,time; fs=[open(p,'a') for p in sys.argv[1:]]; print('ok', flush=True); time.sleep(30)\" '$agentFile' '$guardian' '$stray'",
+            "python3 -c \"import sys,time; fs=[open(p,'a') for p in sys.argv[1:]]; print('ok', flush=True); time.sleep(30)\" '$agentFile' '$guardian' '$oldFile' '$stray'",
         ).start().also { it.inputStream.bufferedReader().readLine() }
         val user = holder(usersFile)
         try {
-            val found = Codex.sessionOfProcess(tab.pid(), emptySet(), root)
+            val found = Codex.sessionOfProcess(tab.pid(), emptySet(), spawnAt, root)
             assertEquals("agent", ((found as Codex.Lookup.Found).session)?.id)
             // Уже занятая — не достаётся второму агенту.
-            assertEquals(Codex.Lookup.Found(null), Codex.sessionOfProcess(tab.pid(), setOf("agent"), root))
+            assertEquals(Codex.Lookup.Found(null), Codex.sessionOfProcess(tab.pid(), setOf("agent"), spawnAt, root))
             // Процесс пользователя к агенту не относится.
-            assertEquals("users", (Codex.sessionOfProcess(user.pid(), emptySet(), root) as Codex.Lookup.Found).session?.id)
+            assertEquals("users", (Codex.sessionOfProcess(user.pid(), emptySet(), spawnAt, root) as Codex.Lookup.Found).session?.id)
         } finally {
             tab.descendants().forEach { it.destroyForcibly() }
             tab.destroyForcibly()
@@ -159,12 +163,28 @@ class CodexTest {
         for (role in Role.entries - Role.ORCHESTRATOR) {
             val text = Codex.profileText(role)
             assertTrue(text, text.lines().any { it.startsWith("developer_instructions = \"") })
+            assertTrue(text, text.lines().contains("model_auto_compact_token_limit = 300000"))
             val prompt = Roles.promptFor(role, Harness.CODEX)
             // У Codex нет SendMessage: упоминание отправило бы его искать несуществующее.
             assertFalse("${role.id}: SendMessage в протоколе Codex", prompt.contains("SendMessage"))
             assertTrue(prompt.contains("STATUS: DONE | DONE_WITH_CONCERNS | BLOCKED"))
             assertTrue(prompt.contains("Не коммить"))
         }
+    }
+
+    /** Ответ подписан задачей, с которой начался ход: отчёт по старой не спутать с новой. */
+    @Test
+    fun replyNamesTheTaskItAnswers() {
+        val file = Files.createTempFile("rollout", ".jsonl")
+        Files.writeString(
+            file,
+            started + "\n" +
+                """{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions"}]}}""" + "\n" +
+                """{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"1. Замени иконку\n2. Остальное"}]}}""" + "\n" +
+                """{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"готово"}}""" + "\n",
+        )
+        val replies = Codex.RolloutReader(file).readCompletedTurns()
+        assertEquals(listOf("[в ответ на: «1. Замени иконку»]\nготово"), replies)
     }
 
     @Test

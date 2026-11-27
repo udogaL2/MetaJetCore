@@ -29,6 +29,9 @@ import java.util.concurrent.TimeUnit
  *
  * Транспорт: JSON-RPC поверх POST (streamable HTTP). Отвечаем обычным JSON; SSE не нужен,
  * потому что у нас нет серверных нотификаций.
+ *
+ * Рядом — `GET /mjc/wait`, будильник оркестратора (docs/PLAN-WAKE.md): не MCP, а обычный
+ * HTTP, потому что ждёт его `curl` в фоновой команде, а не клиент MCP.
  */
 @Service(Service.Level.PROJECT)
 class McpServerService(private val project: Project) : Disposable {
@@ -135,8 +138,11 @@ class McpServerService(private val project: Project) : Disposable {
         return try {
             val httpServer = HttpServer.create(address, BACKLOG)
             httpServer.createContext(PATH) { exchange -> handleSafely(exchange) }
-            // Небольшой пул: запросы редкие, но spawn может держать поток десятки секунд.
-            httpServer.executor = Executors.newFixedThreadPool(4) { runnable ->
+            httpServer.createContext(McpTools.WAKE_PATH) { exchange -> handleWait(exchange) }
+            // Пул без потолка: будильник держит поток часами, по одному на оркестратора, и
+            // фиксированный пул из четырёх потоков заняли бы четыре оркестратора — MCP
+            // перестал бы отвечать всем. Потоки живут, пока нужны, простаивающие уходят сами.
+            httpServer.executor = Executors.newCachedThreadPool { runnable ->
                 Thread(runnable, "MetaJetCore-MCP").apply { isDaemon = true }
             }
             httpServer.start()
@@ -170,6 +176,21 @@ class McpServerService(private val project: Project) : Disposable {
     }
 
     // ------------------------------------------------------------------ HTTP
+
+    /**
+     * Будильник: ответ — текст, который оркестратор прочтёт, проснувшись. Всегда 200: `curl`
+     * без `-f` печатает тело при любом коде, а объяснение нужно и при отказе.
+     */
+    private fun handleWait(exchange: HttpExchange) {
+        try {
+            val text = tools.wait(McpTools.Caller(exchange.remoteAddress.port, exchange.localAddress.port))
+            respond(exchange, 200, if (text.isEmpty()) "" else text + "\n", "text/plain; charset=utf-8")
+        } catch (e: Throwable) {
+            log.warn("MetaJetCore: будильник упал", e)
+        } finally {
+            exchange.close()
+        }
+    }
 
     private fun handleSafely(exchange: HttpExchange) {
         try {
@@ -255,9 +276,14 @@ class McpServerService(private val project: Project) : Disposable {
         "error" to Json.obj("code" to Json.of(code), "message" to Json.of(message)),
     ).render()
 
-    private fun respond(exchange: HttpExchange, status: Int, body: String) {
+    private fun respond(
+        exchange: HttpExchange,
+        status: Int,
+        body: String,
+        contentType: String = "application/json; charset=utf-8",
+    ) {
         val bytes = body.toByteArray(StandardCharsets.UTF_8)
-        exchange.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+        exchange.responseHeaders.add("Content-Type", contentType)
         exchange.sendResponseHeaders(status, if (bytes.isEmpty()) -1 else bytes.size.toLong())
         if (bytes.isNotEmpty()) exchange.responseBody.use { it.write(bytes) }
     }

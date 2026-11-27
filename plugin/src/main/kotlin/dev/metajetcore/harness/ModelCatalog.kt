@@ -44,24 +44,39 @@ object ModelCatalog {
         Harness.CODEX, Harness.B24 -> emptyList()
     }
 
-    private val cache = HashMap<String, List<Model>>()
+    private class Entry(val models: List<Model>, val at: Long)
+
+    private val cache = HashMap<String, Entry>()
+
+    /**
+     * Сколько список считается свежим. Раньше удачный ответ жил до перезапуска IDE, и вышедшая
+     * модель (17.11 — gpt-6.2 у Codex) в списке не появлялась. Короткий срок, а не «каждый раз»:
+     * опрос CLI — запуск процесса, а настройки открывают и закрывают подряд.
+     */
+    private const val FRESH_MS = 2 * 60_000L
     private val inFlight = HashMap<String, CompletableFuture<List<Model>?>>()
 
     /** Ключ включает команду: сменили обёртку — список могли бы отдать другой. */
     private fun key(harness: Harness, command: String) = harness.key + "\u0000" + command
 
     @Synchronized
-    fun cached(harness: Harness, command: String): List<Model>? = cache[key(harness, command)]
+    fun cached(harness: Harness, command: String): List<Model>? = cache[key(harness, command)]?.models
+
+    /** Список есть, но старше [FRESH_MS] — показать его и спросить CLI заново. */
+    @Synchronized
+    fun stale(harness: Harness, command: String): Boolean =
+        cache[key(harness, command)]?.let { System.currentTimeMillis() - it.at > FRESH_MS } ?: true
 
     /**
      * Список моделей; null — CLI не ответил. Повторные вызовы до ответа получают тот же future,
      * удачный ответ живёт до перезапуска IDE, неудачный не кэшируется — следующее открытие
-     * настроек спросит снова.
+     * настроек спросит снова. Старый список (см. [FRESH_MS]) спрашивается заново.
      */
     @Synchronized
     fun load(harness: Harness, command: String, shellPath: String): CompletableFuture<List<Model>?> {
         val key = key(harness, command)
-        cache[key]?.let { return CompletableFuture.completedFuture(it) }
+        cache[key]?.takeIf { System.currentTimeMillis() - it.at <= FRESH_MS }
+            ?.let { return CompletableFuture.completedFuture(it.models) }
         inFlight[key]?.let { return it }
         val future = CompletableFuture<List<Model>?>()
         inFlight[key] = future
@@ -73,7 +88,7 @@ object ModelCatalog {
                 null
             }
             synchronized(this) {
-                if (!models.isNullOrEmpty()) cache[key] = models
+                if (!models.isNullOrEmpty()) cache[key] = Entry(models, System.currentTimeMillis())
                 inFlight.remove(key)
             }
             future.complete(models?.takeIf { it.isNotEmpty() })

@@ -98,8 +98,15 @@ class MjcSettings : PersistentStateComponent<MjcSettings> {
      * спрашивает «Review hooks» на старте, а флаг `--dangerously-bypass-hook-trust`
      * запустил бы непроверенный код (docs/PLAN-0.4.md §4.6). Строка видна в настройках
      * целиком, чтобы это решение можно было пересмотреть, не трогая код.
+     *
+     * `-s danger-full-access`, а не `workspace-write`: в песочнице не запускаются браузеры, а
+     * без них имплементер не гоняет юниты (chef), а ресерчер — playwright. Seatbelt Codex
+     * запрещает Chromium регистрировать Mach-порт (`MachPortRendezvousServer: Permission
+     * denied (1100)`), и ключа, который это разрешает, в Codex 0.169 нет — проверено
+     * `codex sandbox` 16.11. Сеть (`network_access=true`) песочницу бы спасла, браузеры —
+     * нет. Решение разработчика: тот же уровень доверия, что у b24 в yolo.
      */
-    var codexArgs: String = "-s workspace-write -a never --disable hooks"
+    var codexArgs: String = DEFAULT_CODEX_ARGS
 
     /** Команда запуска b24-cowork-code-cli. Как и у Claude, сюда вписывается обёртка. */
     var b24LaunchCommand: String = "b24-cowork-code-cli"
@@ -165,10 +172,16 @@ class MjcSettings : PersistentStateComponent<MjcSettings> {
 
     override fun loadState(state: MjcSettings) {
         XmlSerializerUtil.copyBean(state, this)
+        // Сохранённое прежнее значение по умолчанию — не выбор разработчика, а снимок старой
+        // версии: без переноса песочница осталась бы у тех, кто хоть раз нажал «Применить».
+        if (codexArgs.trim() == LEGACY_CODEX_ARGS) codexArgs = DEFAULT_CODEX_ARGS
     }
 
     companion object {
         const val MAX_PANEL_PER_HARNESS = 3
+
+        const val DEFAULT_CODEX_ARGS = "-s danger-full-access -a never --disable hooks"
+        private const val LEGACY_CODEX_ARGS = "-s workspace-write -a never --disable hooks"
 
         /** Обратный слэш кодом, чтобы не плодить экранирование в исходнике. */
         private val WINDOWS_SEPARATOR: Char = 92.toChar()

@@ -74,6 +74,10 @@ object Terminal {
     private const val TABS_MANAGER = "com.intellij.terminal.frontend.toolwindow.TerminalToolWindowTabsManager"
     private const val VIEW_KT = "com.intellij.terminal.frontend.view.TerminalViewKt"
     private const val TERMINAL_VIEW_FILE = "com.intellij.terminal.frontend.editor.TerminalViewVirtualFile"
+    private const val TOOL_WINDOW_TAB_FILE = "com.intellij.openapi.wm.impl.tabInEditor.ToolWindowEditorTabFile"
+    private const val TOOL_WINDOW_TAB_MANAGER = "com.intellij.openapi.wm.impl.tabInEditor.ToolWindowEditorTabManager"
+    private const val TOOL_WINDOW_TAB = "com.intellij.terminal.frontend.toolwindow.TerminalToolWindowTab"
+    private const val TERMINAL_TOOL_WINDOW = "Terminal"
 
     /**
      * Вкладка AIR (Agent Threads, `plugins/air-plugin`): сессия Claude Code в своём редакторе,
@@ -333,9 +337,43 @@ object Terminal {
             return emptyList()
         }
         return files.mapNotNull { file ->
-            if (file.javaClass.name != TERMINAL_VIEW_FILE) null
-            else call(file, "getTab")?.let { tab -> file to tab }
+            when (file.javaClass.name) {
+                TERMINAL_VIEW_FILE -> call(file, "getTab")?.let { tab -> file to tab }
+                TOOL_WINDOW_TAB_FILE -> draggedTerminalTab(project, file)?.let { tab -> file to tab }
+                else -> null
+            }
         }
+    }
+
+    /**
+     * Вкладка терминала, которую разработчик перетащил мышью из тулвиндоу в editor area.
+     *
+     * Это не `TerminalViewVirtualFile`: перетаскивание — общий механизм платформы «вкладка
+     * тулвиндоу в редакторе» (`tool-window-editor-tab://…/Terminal/…`), и файл знает только
+     * свой `Content`. Из `getTabs()` такая вкладка уходит, поэтому оркестратор, запущенный
+     * командой `claude` в терминале и перетащенный наверх, не находился нигде, и агенты
+     * открывались в текущем окне (26.11, PhpStorm 263.8054). Терминал кладёт свою вкладку
+     * в `Content` под ключом `TerminalToolWindowTab.KEY` — по нему и достаём (байткод
+     * `TerminalToolWindowTabsManagerImpl`, 263.8054). Всё внутреннее — только рефлексией.
+     */
+    internal fun draggedTerminalTab(project: Project, file: VirtualFile): Any? = try {
+        if (call(file, "getToolWindowId") != TERMINAL_TOOL_WINDOW) {
+            null
+        } else {
+            val managerClass = loadClass(TOOL_WINDOW_TAB_MANAGER)
+            val manager = managerClass?.let { project.getService(it) }
+            val session = manager?.javaClass?.methods
+                ?.firstOrNull { it.name == "getSession" && it.parameterCount == 1 }
+                ?.invoke(manager, file)
+            val content = session?.let { call(it, "getContent") } as? Content
+            val companion = loadClass(TOOL_WINDOW_TAB)?.getField("Companion")?.get(null)
+            @Suppress("UNCHECKED_CAST")
+            val key = companion?.let { call(it, "getKEY") } as? com.intellij.openapi.util.Key<Any>
+            if (content == null || key == null) null else content.getUserData(key)
+        }
+    } catch (e: Throwable) {
+        log.debug("MetaJetCore: перетащенная вкладка терминала не разобралась", e)
+        null
     }
 
     /**
@@ -347,7 +385,32 @@ object Terminal {
      * публичного интерфейса файла.
      */
     fun airThreadFile(project: Project, sessionId: String): VirtualFile? = airThreadFiles(project)
-        .firstOrNull { call(it, "getThreadId") == sessionId }
+        .firstOrNull { file -> airIds(file).any { it == sessionId } }
+
+    /**
+     * Все id сессии, которые вкладка AIR о себе знает.
+     *
+     * Одного `getThreadId()` мало: у треда, начатого кнопкой «новый тред», AIR сначала
+     * заводит свой локальный id (`local:<uuid>` в журнале `SessionIdentityRegistryServiceImpl`),
+     * а сессию Claude привязывает к нему позже — `threadId` при этом может остаться
+     * локальным (PhpStorm 263.8054, 26.11: 28 спавнов из 29 за день открылись не рядом
+     * с оркестратором). Id Claude-сессии тогда лежит в `getSessionId()`, в
+     * `getThreadIdentity()` (`claude:<sessionId>`) или в адресе сессии. Сверяем со всеми:
+     * совпадение по полному UUID чужим не бывает.
+     */
+    fun airIds(file: VirtualFile): Set<String> {
+        val ids = LinkedHashSet<String>()
+        for (getter in AIR_ID_GETTERS) {
+            val raw = call(file, getter)?.toString()?.takeIf { it.isNotBlank() } ?: continue
+            ids.add(raw)
+            // threadIdentity и адрес — «харнес:id» или строка data-класса с id внутри.
+            UUID_IN_TEXT.findAll(raw).forEach { ids.add(it.value) }
+        }
+        return ids
+    }
+
+    private val AIR_ID_GETTERS = listOf("getThreadId", "getSessionId", "getThreadIdentity", "getTopLevelSessionAddress")
+    private val UUID_IN_TEXT = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
     /** Открытые вкладки AIR — для поиска родителя и диагностики. */
     fun airThreadFiles(project: Project): List<VirtualFile> = try {
@@ -620,7 +683,11 @@ object Terminal {
             append("терминалов в editor area: ${inEditor.size}")
             if (inEditor.isNotEmpty()) append(" (${inEditor.joinToString { it.name }})")
             append('\n')
-            append("вкладок AIR (Agent Threads): ${airThreadFiles(project).size}\n")
+            val air = airThreadFiles(project)
+            append("вкладок AIR (Agent Threads): ${air.size}\n")
+            // Id каждой: по ним ищется оркестратор во вкладке AIR, и когда агент открылся
+            // не рядом, сверять надо именно их с sessionId оркестратора.
+            for (file in air) append("  ${file.presentableName}: ${airIds(file).joinToString()}\n")
             // Какая вкладка выбрана: спавн агента не должен уводить разработчика с
             // оркестратора, а проверить это иначе нечем.
             append("активная вкладка редактора: ${selectedEditorTab(project) ?: "нет"}\n")

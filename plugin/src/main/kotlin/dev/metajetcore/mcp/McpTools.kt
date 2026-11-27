@@ -11,6 +11,7 @@ import dev.metajetcore.agents.DeliveryResult
 import dev.metajetcore.agents.ResetResult
 import dev.metajetcore.harness.Harness
 import dev.metajetcore.agents.SpawnResult
+import dev.metajetcore.agents.WakeResult
 import dev.metajetcore.roles.Role
 import dev.metajetcore.roles.RoleInstaller
 import dev.metajetcore.settings.MjcSettings
@@ -77,8 +78,10 @@ class McpTools(private val project: Project) {
                 "harness" to schema(
                     "string",
                     "Чем запустить агента; обычно не нужно — харнес роли задан в настройках " +
-                        "плагина. Агент Codex или b24 получает задачу сразу при старте, отвечает через " +
-                        "await_messages, новые задачи — через send_to_agent.",
+                        "плагина. Агент Codex или b24 получает задачу сразу при старте, его ответ будит " +
+                        "тебя будильником (фоновая команда из ответа плагина) и забирается " +
+                        "await_messages, новые задачи — через send_to_agent. Модель роли из настроек " +
+                        "относится к харнесу роли; на другом харнесе без model — модель из конфига его CLI.",
                     enumValues = Harness.entries.map { it.key },
                 ),
             ),
@@ -89,7 +92,8 @@ class McpTools(private val project: Project) {
             description = "Отправить сообщение агенту НЕ-Claude (Codex, b24): новая задача, " +
                 "«Продолжай: фаза P+1», правки после гейта. Сообщение встаёт в его очередь " +
                 "новым ходом, текст доезжает как есть. Агентам Claude Code пиши SendMessage — " +
-                "этот инструмент им не доставляет. Ответ забирай через await_messages.",
+                "этот инструмент им не доставляет. Ответ разбудит тебя сам, если взведён " +
+                "будильник (фоновая команда — её даёт плагин); забрать — await_messages.",
             properties = Json.obj(
                 "name" to schema("string", "Имя агента"),
                 "text" to schema("string", "Текст сообщения, целиком"),
@@ -101,8 +105,10 @@ class McpTools(private val project: Project) {
             description = "Дождаться ответов агентов НЕ-Claude (Codex, b24): плагин читает их " +
                 "ленты и отдаёт завершённые ходы. С names — ждёт, пока ответит каждый (волна " +
                 "tempo), без — первый ответ любого. По таймауту возвращает что есть и кто ещё " +
-                "в работе: вызови снова. Ответы агентов Claude Code приходят сами, через " +
-                "SendMessage, их здесь не ждут.",
+                "в работе. Долго ждать здесь не нужно: взведи будильник — фоновую команду, " +
+                "которую плагин подскажет в ответе, — он разбудит тебя, когда агент ответит; " +
+                "тогда забери ответы с timeout_s=0. Ответы агентов Claude Code приходят сами, " +
+                "через SendMessage, их здесь не ждут.",
             properties = Json.obj(
                 "names" to Json.obj(
                     "type" to Json.of("array"),
@@ -187,7 +193,7 @@ class McpTools(private val project: Project) {
             // инструменты не работают вовсе — «по всему проекту» означало бы чужих агентов
             // (docs/PLAN-TEAM.md).
             val me = resolveCaller(caller) ?: return textResult(NO_CALLER, isError = true)
-            when (name) {
+            val result = when (name) {
                 "spawn_agent" -> spawnAgent(args, me)
                 "send_to_agent" -> sendToAgent(args, me)
                 "await_messages" -> awaitMessages(args, me)
@@ -198,6 +204,7 @@ class McpTools(private val project: Project) {
                 "focus_agent" -> focusAgent(args, me)
                 else -> readTab(args, me)
             }
+            withWakeHint(result, me)
         } catch (e: Throwable) {
             // Инструмент, бросивший исключение, для оркестратора выглядит как обрыв связи.
             // Возвращаем текстом, чтобы он мог принять решение сам.
@@ -444,6 +451,14 @@ class McpTools(private val project: Project) {
             )
             DeliveryResult.UnknownAgent -> textResult(notInGroup(name), isError = true)
             is DeliveryResult.Failed -> textResult("не доставлено: ${result.reason}", isError = true)
+            is DeliveryResult.WaitsForTurn -> textResult(
+                "'$name' сейчас в ходе" + (result.turnSince?.let { " (с ${dev.metajetcore.agents.clock(it)})" } ?: "") +
+                    ": сообщение принято в очередь Codex и станет следующим ходом, когда текущий " +
+                    "кончится" + (result.inQueue?.let { "; в очереди сейчас: $it" } ?: "") + ". На " +
+                    "экране вкладки до этого его не будет. Ответ придёт через await_messages / будильник " +
+                    "после ответа на текущий ход, с подписью «в ответ на». Больше не досылай: копи правки и " +
+                    "отправь одним пронумерованным заданием после ответа.",
+            )
         }
     }
 
@@ -456,7 +471,13 @@ class McpTools(private val project: Project) {
                 if (result.messages.isEmpty()) append("Новых ответов нет.\n")
                 for (message in result.messages) {
                     append("=== от ${message.from} ===\n")
-                    append(message.text.ifBlank { "(ход без текста)" })
+                    // Пустой ход бывает, когда Codex встал на вопросе во вкладке (меню «choose a
+                    // rewrite» фильтра 16.11): без подсказки оркестратор ждёт ответа, которого нет.
+                    append(
+                        message.text.ifBlank {
+                            "(ход без текста: агент мог остановиться на вопросе во вкладке — посмотри read_tab)"
+                        },
+                    )
                     append("\n\n")
                 }
                 if (result.stillWorking.isNotEmpty()) {
@@ -474,13 +495,19 @@ class McpTools(private val project: Project) {
 
     private fun closeAgent(args: Json, me: SessionRecord): Json {
         val name = args["name"]?.asString ?: return textResult("ошибка: нет name", isError = true)
+        // До закрытия: потом агента в группе нет. Сообщения из очереди Codex с закрытием
+        // пропадают молча — 16.11 так ушли две поправки оркестратора. Говорим, чтобы он
+        // переотправил их новому агенту.
+        val lost = manager.undelivered(me, name)?.takeIf { it > 0 }
+            ?.let { "\nВнимание: $it сообщ. так и не стали ходом (ждали в очереди Codex) — новому агенту их нужно отправить заново." }
+            .orEmpty()
         return when (val result = manager.close(me, name)) {
-            is CloseResult.Closed -> textResult("'$name' завершён, вкладка закрыта")
+            is CloseResult.Closed -> textResult("'$name' завершён, вкладка закрыта$lost")
             is CloseResult.UnknownTab -> textResult(notInGroup(name), isError = true)
             // Не ошибка: агент завершён, то есть инструмент своё дело сделал. Ошибкой это
             // выглядело бы как «закрыть не удалось», и оркестратор пошёл бы повторять вызов
             // на уже мёртвой сессии.
-            is CloseResult.TabLeftOpen -> textResult(result.reason)
+            is CloseResult.TabLeftOpen -> textResult(result.reason + lost)
         }
     }
 
@@ -535,13 +562,106 @@ class McpTools(private val project: Project) {
         )
     }
 
+    // -------------------------------------------------------------- будильник
+
+    /**
+     * Кто ждёт будильника и жив ли его процесс. Процесс — тот, что держит соединение (`curl`),
+     * вызывающий — `claude` над ним. Подменяется в тестах: там вызовы идут не по сети.
+     */
+    internal var resolveWaiter: (Caller?) -> Pair<SessionRecord, () -> Boolean>? = { caller ->
+        caller?.let { CallerResolver.resolve(it.clientPort, it.serverPort) }?.let { resolved ->
+            resolved.record to {
+                resolved.pids.any { pid -> ProcessHandle.of(pid).map { it.isAlive }.orElse(false) }
+            }
+        }
+    }
+
+    /**
+     * `GET /mjc/wait`: держать соединение, пока агент Codex/b24 группы не ответит или не
+     * пропадёт (docs/PLAN-WAKE.md). Возвращает текст, который оркестратор увидит, когда его
+     * разбудит завершение фоновой команды. Текст обязан объяснять себя сам: будильник
+     * переживает `/clear`, и проснуться может сессия с пустым контекстом (проверено живьём).
+     */
+    fun wait(caller: Caller?): String = try {
+        val (me, alive) = resolveWaiter(caller)
+            ?: return "MetaJetCore: будильник не взведён — $NO_CALLER"
+        when (val result = manager.wake(me, alive)) {
+            is WakeResult.Replies ->
+                "MetaJetCore: ответили агенты твоей группы: ${result.from.joinToString()}. " +
+                    "Забери ответы: await_messages(timeout_s=0). Если кто-то из Codex/b24 ещё в " +
+                    "работе, снова запусти в фоне (Bash, run_in_background=true): ${wakeCommand()}"
+            is WakeResult.Gone ->
+                "MetaJetCore: из твоей группы пропали ${result.names.joinToString()} — вкладка " +
+                    "закрыта или процесс агента завершился. Проверь list_agents; если ждёшь " +
+                    "других агентов Codex/b24, снова запусти в фоне: ${wakeCommand()}"
+            is WakeResult.Stuck ->
+                "MetaJetCore: ${result.names.joinToString()} не работают, а твои сообщения ждут в " +
+                    "очереди Codex — ход сам не начнётся. Посмотри вкладку: read_tab(name). Скорее " +
+                    "всего, там вопрос или меню; разбери его (brief_agent) или скажи разработчику. " +
+                    "Затем снова запусти в фоне: ${wakeCommand()}"
+            WakeResult.NoAgents ->
+                "MetaJetCore: в твоей группе нет агентов Codex или b24 — будить нечем. " +
+                    "Агенты Claude Code пишут тебе сами, через SendMessage."
+            WakeResult.Replaced -> "MetaJetCore: этот будильник заменён более новым — ничего делать не нужно."
+            WakeResult.ClientGone -> ""
+            WakeResult.Stopped ->
+                "MetaJetCore: плагин остановлен (IDE закрывается или плагин обновляется). " +
+                    "Когда IDE поднимется, вызови list_agents — он скажет, как снова взвести будильник."
+        }
+    } catch (e: Throwable) {
+        "MetaJetCore: будильник упал: ${e.message ?: e.javaClass.simpleName}. Вызови list_agents."
+    }
+
+    /**
+     * Команда будильника. `curl`, а не свой скрипт: ставить нечего, а правило прав читается из
+     * самой команды. Хвост `|| echo` — на обрыв связи: без него оркестратор проснулся бы с
+     * голым кодом ошибки curl.
+     */
+    internal fun wakeCommand(): String {
+        val port = runCatching { project.getService(McpServerService::class.java)?.boundPort }.getOrNull() ?: -1
+        return "curl -sS http://127.0.0.1:$port$WAKE_PATH || echo 'MetaJetCore: связь с плагином " +
+            "оборвалась — IDE закрыта или плагин перезагружен. Когда IDE поднимется, вызови list_agents.'"
+    }
+
+    /**
+     * Подсказка, если группа ждёт Codex/b24 без будильника. Дописывается к ответу любого
+     * инструмента: модель, забывшая взвести будильник или перевзвести его после
+     * пробуждения, видит это при первом же обращении к плагину.
+     */
+    internal fun wakeHint(me: SessionRecord): String? {
+        val waiting = manager.unattended(me) ?: return null
+        return buildString {
+            append("БУДИЛЬНИК НЕ ВЗВЕДЁН. ")
+            if (waiting.unread.isNotEmpty()) {
+                append("Непрочитанные ответы: ${waiting.unread.joinToString()} — забери await_messages(timeout_s=0). ")
+            }
+            if (waiting.working.isNotEmpty()) append("В работе: ${waiting.working.joinToString()}. ")
+            append("Не жди их циклом await_messages: запусти один раз в фоне (Bash, ")
+            append("run_in_background=true): ${wakeCommand()} — команда завершится, когда агент ")
+            append("Codex/b24 твоей группы ответит или пропадёт, и Claude Code разбудит тебя. Пока она ")
+            append("ждёт, работай дальше. Проснулся — забери ответы await_messages(timeout_s=0) и, если ")
+            append("кто-то ещё в работе, запусти её снова.")
+        }
+    }
+
+    private fun withWakeHint(result: Json, me: SessionRecord): Json {
+        val hint = runCatching { wakeHint(me) }.getOrNull() ?: return result
+        val obj = result as? Json.Obj ?: return result
+        val content = (obj["content"] as? Json.Arr)?.items ?: return result
+        val note = Json.obj("type" to Json.of("text"), "text" to Json.of(hint))
+        return Json.Obj(obj.fields + ("content" to Json.arr(content + note)))
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private fun describe(agent: AgentInfo): String = buildString {
         append("- ${agent.name}")
         append("  роль=${agent.role?.id ?: "неизвестна"}")
         if (agent.harness != Harness.CLAUDE) append("  харнес=${agent.harness.key}")
+        // Пустая модель у Codex и b24 — флаг -m не передан: модель берёт сам CLI из своего
+        // конфига. Говорим это прямо, иначе оркестратор додумывает модель сам.
         if (agent.model.isNotBlank()) append("  модель=${agent.model}")
+        else if (agent.harness != Harness.CLAUDE) append("  модель=из конфига ${agent.harness.displayName}")
         agent.status?.let { append("  статус=$it") }
         agent.pid?.let { append("  pid=$it") }
         // Без адреса — не «пиши по имени»: по имени сообщение может уйти чужой сессии. Адреса
@@ -586,6 +706,9 @@ class McpTools(private val project: Project) {
         const val DEFAULT_AWAIT_S = 45L
         const val MAX_AWAIT_S = 120L
         const val REVIEW_DOMAIN = "review"
+
+        /** Путь будильника на сервере плагина (docs/PLAN-WAKE.md). */
+        const val WAKE_PATH = "/mjc/wait"
 
         /** Инструменты, которые работают с агентами и потому — только в группе вызывающего. */
         val AGENT_TOOLS = setOf(
