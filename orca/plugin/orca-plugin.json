@@ -1,0 +1,414 @@
+{
+  "manifestVersion": 2,
+  "id": "metaorc-roles",
+  "name": "metaorc: роли агентов",
+  "version": "0.3.0",
+  "description": "Оркестратор задачи, роли агентов и состав итогового ревью metaorc — как в настройках плагина PhpStorm. Действует со следующего запуска агента, в том числе у уже работающих оркестраторов.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "roles",
+        "title": "Роли агентов",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "settings": [
+      {
+        "key": "orchestrator.agent",
+        "title": "Оркестратор задачи",
+        "type": "string",
+        "default": "claude:opus",
+        "enum": [
+          "claude:opus",
+          "claude:fable",
+          "claude:sonnet",
+          "claude:haiku",
+          "codex:gpt-6.2-sol",
+          "codex:gpt-6.2-astra",
+          "codex:gpt-6.1-terra",
+          "codex:gpt-6.1-sol",
+          "codex:gpt-6-astra",
+          "codex:gpt-6-sol"
+        ],
+        "enumLabels": [
+          "Claude · Opus 5.5",
+          "Claude · Fable 5.2",
+          "Claude · Sonnet 5.5",
+          "Claude · Haiku 5.5",
+          "Codex · GPT-6.2-Sol",
+          "Codex · GPT-6.2-Astra",
+          "Codex · GPT-6.1 Terra",
+          "Codex · GPT-6.1-Sol",
+          "Codex · GPT-6-Astra",
+          "Codex · GPT-6-Sol"
+        ],
+        "description": "Сессия, которую /metaorc из основного checkout запускает на стенде задачи"
+      },
+      {
+        "key": "orchestrator.effort",
+        "title": "Оркестратор задачи — effort",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "enumLabels": [
+          "как у модели",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "description": "ultra — только у Codex"
+      },
+      {
+        "key": "planner.agent",
+        "title": "Роль · Планировщик",
+        "type": "string",
+        "default": "claude:opus",
+        "enum": [
+          "claude:opus",
+          "claude:fable",
+          "claude:sonnet",
+          "claude:haiku",
+          "codex:gpt-6.2-sol",
+          "codex:gpt-6.2-astra",
+          "codex:gpt-6.1-terra",
+          "codex:gpt-6.1-sol",
+          "codex:gpt-6-astra",
+          "codex:gpt-6-sol"
+        ],
+        "enumLabels": [
+          "Claude · Opus 5.5",
+          "Claude · Fable 5.2",
+          "Claude · Sonnet 5.5",
+          "Claude · Haiku 5.5",
+          "Codex · GPT-6.2-Sol",
+          "Codex · GPT-6.2-Astra",
+          "Codex · GPT-6.1 Terra",
+          "Codex · GPT-6.1-Sol",
+          "Codex · GPT-6-Astra",
+          "Codex · GPT-6-Sol"
+        ]
+      },
+      {
+        "key": "planner.effort",
+        "title": "Роль · Планировщик — effort",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "enumLabels": [
+          "как у модели",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "description": "ultra — только у Codex"
+      },
+      {
+        "key": "implementer.agent",
+        "title": "Роль · Имплементер",
+        "type": "string",
+        "default": "claude:opus",
+        "enum": [
+          "claude:opus",
+          "claude:fable",
+          "claude:sonnet",
+          "claude:haiku",
+          "codex:gpt-6.2-sol",
+          "codex:gpt-6.2-astra",
+          "codex:gpt-6.1-terra",
+          "codex:gpt-6.1-sol",
+          "codex:gpt-6-astra",
+          "codex:gpt-6-sol"
+        ],
+        "enumLabels": [
+          "Claude · Opus 5.5",
+          "Claude · Fable 5.2",
+          "Claude · Sonnet 5.5",
+          "Claude · Haiku 5.5",
+          "Codex · GPT-6.2-Sol",
+          "Codex · GPT-6.2-Astra",
+          "Codex · GPT-6.1 Terra",
+          "Codex · GPT-6.1-Sol",
+          "Codex · GPT-6-Astra",
+          "Codex · GPT-6-Sol"
+        ]
+      },
+      {
+        "key": "implementer.effort",
+        "title": "Роль · Имплементер — effort",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "enumLabels": [
+          "как у модели",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "description": "ultra — только у Codex"
+      },
+      {
+        "key": "researcher.agent",
+        "title": "Роль · Ресерчер",
+        "type": "string",
+        "default": "codex:gpt-6.2-sol",
+        "enum": [
+          "claude:opus",
+          "claude:fable",
+          "claude:sonnet",
+          "claude:haiku",
+          "codex:gpt-6.2-sol",
+          "codex:gpt-6.2-astra",
+          "codex:gpt-6.1-terra",
+          "codex:gpt-6.1-sol",
+          "codex:gpt-6-astra",
+          "codex:gpt-6-sol"
+        ],
+        "enumLabels": [
+          "Claude · Opus 5.5",
+          "Claude · Fable 5.2",
+          "Claude · Sonnet 5.5",
+          "Claude · Haiku 5.5",
+          "Codex · GPT-6.2-Sol",
+          "Codex · GPT-6.2-Astra",
+          "Codex · GPT-6.1 Terra",
+          "Codex · GPT-6.1-Sol",
+          "Codex · GPT-6-Astra",
+          "Codex · GPT-6-Sol"
+        ]
+      },
+      {
+        "key": "researcher.effort",
+        "title": "Роль · Ресерчер — effort",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "enumLabels": [
+          "как у модели",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "description": "ultra — только у Codex"
+      },
+      {
+        "key": "reviewer.agent",
+        "title": "Роль · Ревьюер",
+        "type": "string",
+        "default": "codex:gpt-6.2-sol",
+        "enum": [
+          "claude:opus",
+          "claude:fable",
+          "claude:sonnet",
+          "claude:haiku",
+          "codex:gpt-6.2-sol",
+          "codex:gpt-6.2-astra",
+          "codex:gpt-6.1-terra",
+          "codex:gpt-6.1-sol",
+          "codex:gpt-6-astra",
+          "codex:gpt-6-sol"
+        ],
+        "enumLabels": [
+          "Claude · Opus 5.5",
+          "Claude · Fable 5.2",
+          "Claude · Sonnet 5.5",
+          "Claude · Haiku 5.5",
+          "Codex · GPT-6.2-Sol",
+          "Codex · GPT-6.2-Astra",
+          "Codex · GPT-6.1 Terra",
+          "Codex · GPT-6.1-Sol",
+          "Codex · GPT-6-Astra",
+          "Codex · GPT-6-Sol"
+        ]
+      },
+      {
+        "key": "reviewer.effort",
+        "title": "Роль · Ревьюер — effort",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "enumLabels": [
+          "как у модели",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "description": "ultra — только у Codex"
+      },
+      {
+        "key": "review.claude.count",
+        "type": "integer",
+        "enum": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "enumLabels": [
+          "нет",
+          "1",
+          "2",
+          "3"
+        ],
+        "default": 0,
+        "title": "Итоговое ревью · Claude — сколько",
+        "description": "Все нули — один ревьюер по настройке роли. Только итоговое ревью: гейты по ходу фичи — один ревьюер."
+      },
+      {
+        "key": "review.claude.model",
+        "title": "Итоговое ревью · Claude — модель",
+        "type": "string",
+        "default": "claude:opus",
+        "enum": [
+          "role",
+          "claude:opus",
+          "claude:fable",
+          "claude:sonnet",
+          "claude:haiku"
+        ],
+        "enumLabels": [
+          "как у роли «Ревьюер»",
+          "Claude · Opus 5.5",
+          "Claude · Fable 5.2",
+          "Claude · Sonnet 5.5",
+          "Claude · Haiku 5.5"
+        ]
+      },
+      {
+        "key": "review.codex.count",
+        "type": "integer",
+        "enum": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "enumLabels": [
+          "нет",
+          "1",
+          "2",
+          "3"
+        ],
+        "default": 1,
+        "title": "Итоговое ревью · Codex — сколько"
+      },
+      {
+        "key": "review.codex.model",
+        "title": "Итоговое ревью · Codex — модель",
+        "type": "string",
+        "default": "codex:gpt-6.2-sol",
+        "enum": [
+          "role",
+          "codex:gpt-6.2-sol",
+          "codex:gpt-6.2-astra",
+          "codex:gpt-6.1-terra",
+          "codex:gpt-6.1-sol",
+          "codex:gpt-6-astra",
+          "codex:gpt-6-sol"
+        ],
+        "enumLabels": [
+          "как у роли «Ревьюер»",
+          "Codex · GPT-6.2-Sol",
+          "Codex · GPT-6.2-Astra",
+          "Codex · GPT-6.1 Terra",
+          "Codex · GPT-6.1-Sol",
+          "Codex · GPT-6-Astra",
+          "Codex · GPT-6-Sol"
+        ]
+      },
+      {
+        "key": "review.b24.count",
+        "type": "integer",
+        "enum": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "enumLabels": [
+          "нет",
+          "1",
+          "2",
+          "3"
+        ],
+        "default": 1,
+        "title": "Итоговое ревью · b24 — сколько",
+        "description": "Модель b24 задаёт слот Qwen Code в Settings → Agents"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "roles",
+        "text": "служебный, скрыт",
+        "tooltip": "Держит плагин запущенным, чтобы настройки ролей сразу попадали в файл"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

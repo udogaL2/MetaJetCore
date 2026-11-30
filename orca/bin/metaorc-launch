@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
 """Поднять агента метаоркестратора во вкладке Orca и (по желанию) отдать ему задачу.
 
-    metaorc-launch <claude|codex|b24> <role> [--title T] [--model M] [--effort E]
+    metaorc-launch [claude|codex|b24] <role> [--title T] [--model M] [--effort E]
                    [--worktree SEL] [--spec-file F] [--run RUN_ID] [--keep-open]
+    metaorc-launch reviewer --final --spec-file F [--run RUN_ID] …   # итоговое ревью составом
+    metaorc-launch orchestrator --worktree path:<стенд> --prompt "/metaorc …"
+
+Харнес, модель и effort роли берутся из настроек ~/.config/metaorc/roles.json (METAORC_ROLES) —
+при каждом запуске, и они главнее аргументов: разработчик меняет роль в одном файле, и следующий
+агент уже идёт так, в том числе у оркестраторов, которые работают давно и помнят старую таблицу
+из скилла. Объяснять им ничего не надо. Исключение — явный b24: его зовут по просьбе разработчика.
+Там же — оркестратор задачи и состав итогового ревью (как reviewPanel плагина PhpStorm).
 
 Почему отдельная команда, а не рецепт в скилле: роль передаётся только своим запуском
 (`orca terminal create --command …` + `worker-start --terminal`), а строка запуска Codex
@@ -28,6 +36,41 @@ import tempfile
 ROLES = ("planner", "implementer", "researcher", "reviewer")
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROLES_DIR = os.path.join(os.path.dirname(HERE), "roles")
+HARNESSES = ("claude", "codex", "b24")
+SETTINGS = os.path.expanduser(os.environ.get("METAORC_ROLES") or "~/.config/metaorc/roles.json")
+# Первый запуск — как в настройках плагина PhpStorm (metajetcore.xml) на 2026-11-30.
+DEFAULT_SETTINGS = {
+    "planner": {"harness": "claude", "model": "opus"},
+    "implementer": {"harness": "claude", "model": "opus"},
+    "researcher": {"harness": "codex", "model": "gpt-6.2-sol"},
+    "reviewer": {"harness": "codex", "model": "gpt-6.2-sol"},
+}
+
+
+def role_settings(role):
+    """Настройка роли (или `orchestrator`, `reviewPanel`) из файла; файла нет — создаём из умолчаний, чтобы было что править руками.
+
+    Сломанный файл — ошибка запуска, а не тихий откат на умолчания: иначе разработчик поправит
+    файл с опечаткой и не узнает, что агенты идут не так.
+    """
+    if not os.path.exists(SETTINGS):
+        try:
+            os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+            with open(SETTINGS, "w", encoding="utf-8") as f:
+                json.dump(DEFAULT_SETTINGS, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+        except OSError:
+            return DEFAULT_SETTINGS.get(role, {})
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            entry = json.load(f).get(role) or {}
+    except (OSError, ValueError, AttributeError) as e:
+        fail("настройки ролей не читаются (%s): %s" % (SETTINGS, e))
+    if isinstance(entry, list):
+        return entry
+    if entry.get("harness") and entry["harness"] not in HARNESSES:
+        fail("%s: у роли %s неизвестный харнес %r" % (SETTINGS, role, entry["harness"]))
+    return entry
 
 
 def fail(msg, **extra):
@@ -202,10 +245,83 @@ def launch_b24(a, title, cwd, reports):
     print(json.dumps(out, ensure_ascii=False))
 
 
+def launch_orchestrator(a):
+    """Оркестратор задачи на стенде — обычный агент Orca (`agent launch`), а не наша вкладка:
+    его ведёт разработчик, роли у него нет. От нас — только модель из настроек."""
+    if not a.prompt:
+        fail("оркестратору нужен --prompt (\"/metaorc <задача>\")")
+    conf = role_settings("orchestrator")
+    harness = conf.get("harness") or "claude"
+    if harness not in ("claude", "codex"):
+        fail("оркестратор задачи бывает только claude или codex, в настройках: " + harness)
+    cmd = ["agent", "launch", "--agent", harness, "--surface", "terminal", "--worktree", a.worktree,
+           "--prompt", a.prompt, "--focus"]
+    if conf.get("model"):
+        cmd += ["--model", conf["model"]]
+        if conf.get("effort"):
+            cmd += ["--effort", conf["effort"]]
+    res = orca(*cmd)
+    print(json.dumps({"ok": True, "harness": harness, "model": conf.get("model"),
+                      "effort": conf.get("effort"), "result": res}, ensure_ascii=False))
+
+
+def launch_panel(a):
+    """Итоговое ревью составом из настроек — как spawnReviewPanel плагина PhpStorm.
+
+    Каждый участник — отдельный запуск этой же команды с --member: упавший не мешает остальным,
+    а сборка строки запуска остаётся одна. Каждому — свой файл отчёта (суффикс слота), сводит
+    первый Claude (иначе первый участник): оркестратору это говорит поле merge ответа.
+    """
+    panel = role_settings("reviewPanel") or []
+    if not panel:
+        return False
+    if not a.spec_file:
+        fail("итоговому ревью нужен --spec-file")
+    spec = open(a.spec_file, encoding="utf-8").read()
+    seen, members = {}, []
+    for m in panel:
+        h = m.get("harness") or "codex"
+        seen[h] = seen.get(h, 0) + 1
+        members.append((m, "review-%s%s" % (h, "-%d" % seen[h] if seen[h] > 1 else "")))
+    results = []
+    for m, slot in members:
+        body = spec
+        if len(members) > 1:
+            body += ("\n\n---\nИтоговое ревью идёт составом из %d ревьюеров, ты — %s. Пиши свой отчёт: к имени "
+                     "файла отчёта из задачи добавь суффикс `-%s` (до расширения). Сводить не нужно — это "
+                     "сделает один из состава по просьбе оркестратора.\n" % (len(members), slot, slot))
+        fd, path = tempfile.mkstemp(prefix="metaorc-%s-" % slot, suffix=".md")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+        cmd = [sys.executable, os.path.realpath(__file__), "reviewer", "--member",
+               m.get("harness", "codex") + ":" + (m.get("model") or ""), "--title", slot,
+               "--worktree", a.worktree, "--spec-file", path, "--timeout-ms", a.timeout_ms]
+        if a.run:
+            cmd += ["--run", a.run]
+        if a.keep_open:
+            cmd.append("--keep-open")
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            out = json.loads(proc.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            out = {"ok": False, "error": (proc.stderr or proc.stdout).strip()[-500:]}
+        out["slot"] = slot
+        results.append(out)
+    started = [r for r in results if r.get("ok")]
+    merger = next((r for r in started if r.get("harness") == "claude"), started[0] if started else None)
+    out = {"ok": bool(started), "final": True, "members": results}
+    if merger and len(started) > 1:
+        out["merge"] = ("Когда ответят все, отправь %s пути отчётов остальных и попроси свести их в итоговый "
+                        "файл по исходному пути из задачи: находки объединить, дубли схлопнуть, расхождения "
+                        "отметить, STATUS: FAIL, если FAIL хотя бы у одного. Повторное ревью дельты — всем "
+                        "участникам, тем же агентам." % merger.get("title"))
+    print(json.dumps(out, ensure_ascii=False))
+    return True
+
+
 def main():
     p = argparse.ArgumentParser(prog="metaorc-launch", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("harness", choices=("claude", "codex", "b24"))
-    p.add_argument("role", choices=ROLES)
+    p.add_argument("target", nargs="+", metavar="[harness] role")
     p.add_argument("--title")
     p.add_argument("--model")
     p.add_argument("--effort")
@@ -214,7 +330,41 @@ def main():
     p.add_argument("--run")
     p.add_argument("--keep-open", action="store_true")
     p.add_argument("--timeout-ms", default="90000")
+    p.add_argument("--final", action="store_true", help="итоговое ревью составом из настроек")
+    p.add_argument("--prompt", help="для orchestrator: первое сообщение оркестратору задачи")
+    p.add_argument("--member", help=argparse.SUPPRESS)  # участник состава: харнес:модель, без настроек роли
     a = p.parse_args()
+
+    if a.target == ["orchestrator"]:
+        launch_orchestrator(a)
+        return
+    if a.final and a.target[-1] == "reviewer" and not a.member and launch_panel(a):
+        return
+
+    # Старая форма `<харнес> <роль>` остаётся: так зовут оркестраторы, начатые до настроек.
+    if len(a.target) == 1:
+        asked, a.role = None, a.target[0]
+    elif len(a.target) == 2:
+        asked, a.role = a.target
+    else:
+        fail("нужно: metaorc-launch [harness] <role>")
+    if a.role not in ROLES:
+        fail("неизвестная роль %r, есть: %s" % (a.role, ", ".join(ROLES)))
+    if asked and asked not in HARNESSES:
+        fail("неизвестный харнес %r, есть: %s" % (asked, ", ".join(HARNESSES)))
+    conf = role_settings(a.role)
+    if a.member:
+        a.harness, _, model = a.member.partition(":")
+        a.model = model or conf.get("model") if a.harness == conf.get("harness") else model or None
+        a.effort = conf.get("effort") if a.harness == conf.get("harness") else None
+    elif asked == "b24":
+        a.harness = "b24"
+    else:
+        a.harness = conf.get("harness") or asked or "claude"
+        # Модель из настроек главнее: та, что прислал оркестратор, могла быть для другого харнеса.
+        a.model = conf.get("model") or (a.model if a.harness == (asked or a.harness) else None)
+        a.effort = conf.get("effort") or a.effort
+    overridden = asked if asked and asked != a.harness else None
 
     if a.spec_file and not os.path.isfile(a.spec_file):
         fail("нет файла задачи: " + a.spec_file)
@@ -259,7 +409,9 @@ def main():
         fail("orca terminal create не вернул handle", result=term)
 
     out = {"ok": True, "handle": handle, "title": title, "harness": a.harness, "role": a.role,
-           "cwd": cwd, "reports": reports, "command": line}
+           "model": a.model, "cwd": cwd, "reports": reports, "command": line}
+    if overridden:
+        out["note"] = "харнес из настроек %s, а не %s" % (SETTINGS, overridden)
 
     wait = orca("terminal", "wait", "--terminal", handle, "--for", "tui-idle",
                 "--timeout-ms", a.timeout_ms)
