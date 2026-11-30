@@ -13,7 +13,7 @@ python3 orca/install.py        # повторный запуск — обнов�
 - роли Claude `~/.claude/agents/metaorc-<role>.md` и профили Codex `~/.codex/metaorc-<role>.config.toml`
   (генерируются из `roles/<role>.md` + `roles/_protocol.md`: после правки ролей — перезапустить);
 - скилл `/metaorc` (`~/.agents/skills/metaorc`, ссылки из `~/.claude/skills`, `~/.codex/skills`);
-- `metaorc-launch` в `~/.local/bin`.
+- `metaorc-launch` и `metaorc-stand` в `~/.local/bin`.
 
 Скилл и `metaorc-launch` — ссылки на репозиторий, их правки действуют сразу.
 Файлы плагина (`mjc-*`, `/orchestrate`) не трогаются: пока жив PhpStorm, схемы живут рядом.
@@ -40,4 +40,6 @@ python3 orca/install.py        # повторный запуск — обнов�
   `python3 orca/install.py` (хуки статуса b24).
 - Видимость внешних worktree у `modules` — по умолчанию (скрыты). `show` на весь репозиторий
   вываливает в панель служебные деревья (barista, /tmp, `.claude/worktrees`) и тормозит Orca;
-  как показывать только стенд пула — открытый вопрос (`docs/PLAN-ORCA.md`).
+  стенд пула виден карточкой только на время задачи: `metaorc-stand show|hide <стенд>` (оркестратор
+  зовёт сам) — то же, что кнопка «Show worktree», через RPC Orca `repo.update`. Стенды в Orca не
+  удалять: снесётся worktree, а бронь, портал и база останутся. Возврат — `bx-pool release`.

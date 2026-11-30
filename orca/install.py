@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Установить набор метаоркестратора для Orca: роли, профили Codex, скилл /metaorc, metaorc-launch.
+"""Установить набор метаоркестратора для Orca: роли, профили Codex, скилл /metaorc, metaorc-launch, metaorc-stand.
 
     python3 orca/install.py            # установить или обновить
     python3 orca/install.py --dry-run  # показать, что будет сделано
@@ -145,7 +145,8 @@ def main():
     link(shared, os.path.join(HOME, ".claude", "skills", "metaorc"))
     link(shared, os.path.join(HOME, ".codex", "skills", "metaorc"))
 
-    link(os.path.join(ROOT, "bin", "metaorc-launch"), os.path.join(HOME, ".local", "bin", "metaorc-launch"))
+    for tool in ("metaorc-launch", "metaorc-stand"):
+        link(os.path.join(ROOT, "bin", tool), os.path.join(HOME, ".local", "bin", tool))
     mirror_qwen_hooks_to_b24()
     print("готово" + (" (dry-run)" if DRY else ""))
 

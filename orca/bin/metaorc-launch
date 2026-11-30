@@ -220,6 +220,11 @@ def main():
         fail("нет файла задачи: " + a.spec_file)
 
     cwd = worktree_path(a.worktree)
+    # `current` внутри Orca для стенда пула даёт selector_not_found: стенды — внешние worktree,
+    # у modules они скрыты, а скрытые `current` не находит. `path:` находит любые (проверено на
+    # pool-04, 2026-11-30), поэтому дальше в Orca идём только по пути.
+    if a.worktree == "current":
+        a.worktree = "path:" + cwd
     reports = os.environ.get("METAORC_REPORTS") or reports_dir(cwd)
     os.makedirs(reports, exist_ok=True)
 

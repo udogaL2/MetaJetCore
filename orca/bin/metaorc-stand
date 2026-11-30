@@ -1,0 +1,11 @@
+#!/bin/bash
+# Обёртка metaorc-stand.js: node берём встроенный в Orca — тот же, что у её CLI, чтобы клиент Orca
+# загрузился ровно в той среде, под которую собран. Системного node может и не быть.
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")")" && pwd)"
+app="${ORCA_APP:-/Applications/Orca.app}"
+node="$app/Contents/Helpers/Orca Agents.app/Contents/MacOS/Orca Agents"
+if [ -x "$node" ]; then
+	exec "$node" "$here/metaorc-stand.js" "$@"
+fi
+ELECTRON_RUN_AS_NODE=1 exec "$app/Contents/MacOS/Orca" "$here/metaorc-stand.js" "$@"
